@@ -40,7 +40,13 @@ jobs:
           D=gamedata/pc; mkdir -p "$D"
           have() { for f in CoDSP.exe gamex86.dll cgamex86.dll uix86.dll; do [ -f "$D/$f" ] || return 1; done; }
           if ! have && [ -n "${COD_BINARIES_URL:-}" ]; then
-            curl -fsSL "$COD_BINARIES_URL" -o /tmp/cod_bin.zip
+            URL="$COD_BINARIES_URL"
+            GID="$(printf '%s' "$URL" | sed -nE 's#.*drive\.google\.com/.*(/d/|[?&]id=)([A-Za-z0-9_-]{20,}).*#\2#p' | head -n1)"
+            [ -z "$GID" ] && printf '%s' "$URL" | grep -qE '^[A-Za-z0-9_-]{25,}$' && GID="$URL"
+            [ -n "$GID" ] && URL="https://drive.usercontent.google.com/download?id=$GID&export=download&confirm=t"
+            curl -fsSL "$URL" -o /tmp/cod_bin.zip
+            ls -l /tmp/cod_bin.zip; file /tmp/cod_bin.zip
+            unzip -l /tmp/cod_bin.zip || { echo "::error::downloaded file is not a zip (Drive link not public / wrong link?). First bytes:"; head -c 300 /tmp/cod_bin.zip; echo; exit 1; }
             for f in CoDSP.exe gamex86.dll cgamex86.dll uix86.dll; do unzip -C -o -j /tmp/cod_bin.zip "*$f" -d "$D" >/dev/null || true; done
             for f in CoDSP.exe gamex86.dll cgamex86.dll uix86.dll; do
               m="$(find "$D" -maxdepth 1 -iname "$f" | head -n1)"; [ -n "$m" ] && [ "$m" != "$D/$f" ] && mv "$m" "$D/$f" || true
