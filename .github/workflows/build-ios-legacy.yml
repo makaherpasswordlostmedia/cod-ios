@@ -156,6 +156,7 @@ jobs:
           set(IOS_SOURCES
               "${IOS_DIR}/src/ios_support.m"
               "${IOS_DIR}/src/ios_touch.c"
+              "${IOS_DIR}/src/ci_path.c"
               "${IOS_DIR}/src/gles1_compat.c")
 
           add_executable(CallOfDuty ${RUNTIME_SOURCES} ${SHIM_SOURCES} ${IOS_SOURCES})
@@ -448,6 +449,8 @@ jobs:
           void ios_wait_foreground(void);
           void ios_install_lifecycle_watch(void);
 
+          void cod_ci_fix(char *path);   /* ci_path.c */
+
           /* ios_touch.c */
           void ios_overlay_draw(void);
           void ios_touch_release_all(void);
@@ -549,7 +552,8 @@ jobs:
           static int has_game(const char *base)
           {
               char p[1200];
-              snprintf(p, sizeof(p), "%s/pc/CoDSP.exe", base);
+              snprintf(p, sizeof(p), "%s/pc/codsp.exe", base);
+              cod_ci_fix(p);
               return access(p, R_OK) == 0;
           }
 
@@ -1594,7 +1598,76 @@ jobs:
               return NULL;
           }
           EOF_COD_7
-          cat > ios-legacy/resources/Info.plist <<'EOF_COD_8'
+          cat > ios-legacy/src/ci_path.c <<'EOF_COD_8'
+          /* ci_path.c - case-insensitive file lookup (the game asks for "codsp.exe", the files may be "CoDSP.exe"). */
+          #include <dirent.h>
+          #include <string.h>
+          #include <strings.h>
+          #include <sys/stat.h>
+
+          /* Rewrites `path` in place so every component matches an existing directory entry, ignoring case.
+           * Components that do not exist at all are left untouched (so new files can still be created). */
+          void cod_ci_fix(char *path)
+          {
+              struct stat st;
+              if (!path || !*path || stat(path, &st) == 0)
+                  return;
+              char out[1100];
+              size_t on = 0;
+              const char *p = path;
+              if (*p == '/') {
+                  out[on++] = '/';
+                  p++;
+              }
+              while (*p) {
+                  const char *e = strchr(p, '/');
+                  size_t cl = e ? (size_t)(e - p) : strlen(p);
+                  if (cl == 0) {
+                      p = e + 1;
+                      continue;
+                  }
+                  if (on + cl + 2 >= sizeof(out))
+                      return;
+                  char comp[300];
+                  if (cl >= sizeof(comp))
+                      return;
+                  memcpy(comp, p, cl);
+                  comp[cl] = 0;
+                  out[on] = 0;
+                  char cand[1100];
+                  memcpy(cand, out, on);
+                  memcpy(cand + on, comp, cl + 1);
+                  if (stat(cand, &st) != 0) {
+                      DIR *d = opendir(on ? out : ".");
+                      if (d) {
+                          struct dirent *de;
+                          while ((de = readdir(d)) != NULL) {
+                              if (strcasecmp(de->d_name, comp) == 0) {
+                                  size_t nl = strlen(de->d_name);
+                                  if (nl < sizeof(comp)) {
+                                      memcpy(comp, de->d_name, nl + 1);
+                                      cl = nl;
+                                  }
+                                  break;
+                              }
+                          }
+                          closedir(d);
+                      }
+                  }
+                  memcpy(out + on, comp, cl);
+                  on += cl;
+                  if (e) {
+                      out[on++] = '/';
+                      p = e + 1;
+                  } else {
+                      p += strlen(p);
+                  }
+              }
+              out[on] = 0;
+              strcpy(path, out);
+          }
+          EOF_COD_8
+          cat > ios-legacy/resources/Info.plist <<'EOF_COD_9'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -1625,8 +1698,8 @@ jobs:
           	<key>UIFileSharingEnabled</key><true/>
           </dict>
           </plist>
-          EOF_COD_8
-          cat > ios-legacy/resources/entitlements.plist <<'EOF_COD_9'
+          EOF_COD_9
+          cat > ios-legacy/resources/entitlements.plist <<'EOF_COD_10'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -1635,8 +1708,8 @@ jobs:
           	<true/>
           </dict>
           </plist>
-          EOF_COD_9
-          cat > ios-legacy/scripts/fetch_sdl.sh <<'EOF_COD_10'
+          EOF_COD_10
+          cat > ios-legacy/scripts/fetch_sdl.sh <<'EOF_COD_11'
           #!/usr/bin/env bash
           # Fetch SDL 2.32.10 into ios-legacy/third_party/SDL and apply the iOS 7 / SDK 9.3 patch.
           # Usage: fetch_sdl.sh [path/to/SDL2-2.32.10.tar.gz]   (downloads if no tarball is given)
@@ -1654,8 +1727,8 @@ jobs:
           mv "$R/third_party/SDL2-$VER" "$DEST"
           patch -d "$DEST" -p1 < "$R/patches/sdl2-ios7.patch"
           echo "SDL $VER ready (iOS 7 patch applied) at $DEST"
-          EOF_COD_10
-          cat > ios-legacy/scripts/package_ios.sh <<'EOF_COD_11'
+          EOF_COD_11
+          cat > ios-legacy/scripts/package_ios.sh <<'EOF_COD_12'
           #!/usr/bin/env bash
           # Usage: package_ios.sh <build-dir> [out-dir]
           # -> <out>/CallOfDuty.ipa (ldid fake-signed; for jailbroken / sideloaded iOS 7+ armv7 devices). No game data inside:
@@ -1675,8 +1748,8 @@ jobs:
           if [ -n "$LDID" ]; then "$LDID" -S"$R/resources/entitlements.plist" "$APP/CallOfDuty"; else echo "warning: ldid not found, binary unsigned"; fi
           (cd "$OUT" && rm -f CallOfDuty.ipa && zip -qr CallOfDuty.ipa Payload)
           echo "built $OUT/CallOfDuty.ipa"
-          EOF_COD_11
-          cat > ios-legacy/scripts/gen_resources.py <<'EOF_COD_12'
+          EOF_COD_12
+          cat > ios-legacy/scripts/gen_resources.py <<'EOF_COD_13'
           #!/usr/bin/env python3
           """Generate placeholder icons and black launch images (pure stdlib). Run once; PNGs are committed."""
           import struct, zlib, sys, os
@@ -1698,8 +1771,8 @@ jobs:
           for n, w, h in (("Default@2x.png", 640, 960), ("Default-568h@2x.png", 640, 1136),
                           ("Default-Landscape~ipad.png", 1024, 748), ("Default-Landscape@2x~ipad.png", 2048, 1496)):
               png(os.path.join(out, n), w, h, black)
-          EOF_COD_12
-          cat > ios-legacy/scripts/patch_cod.py <<'EOF_COD_13'
+          EOF_COD_13
+          cat > ios-legacy/scripts/patch_cod.py <<'EOF_COD_14'
           #!/usr/bin/env python3
           """Adapts the cod-vita sources to iOS 7+ / armv7 (OpenGL ES 1.1, no __thread, no clock_gettime, big-stack entry).
 
@@ -1835,9 +1908,18 @@ jobs:
               t = sub1(t, 'args = "+set com_hunkMegs 96 +set r_flares 0";',
                        'args = getenv("COD_DEFAULT_ARGS") ? getenv("COD_DEFAULT_ARGS") : "+set com_hunkMegs 96 +set r_flares 0";',
                        "kernel32.c default args")
+              t = sub1(t, '    snprintf(out, out_size, "%s/%s", root, rest);\n}',
+                       '    snprintf(out, out_size, "%s/%s", root, rest);\n    cod_ci_fix(out);\n}', "kernel32.c case-insensitive paths")
               t = t.replace('"ux0:data/cod1/', '"')
               t = "/* " + MARK + " */\n" + t
               save("shim/src/kernel32.c", t)
+
+          t = load("runtime/src/module.c")
+          if not patched(t):
+              t = sub1(t, '    FILE *f = fopen(path, "rb");\n    if (!f)\n        return NULL;',
+                       '    char fixed[1200];\n    snprintf(fixed, sizeof(fixed), "%s", path);\n    cod_ci_fix(fixed);\n    FILE *f = fopen(fixed, "rb");\n    if (!f)\n        return NULL;', "module.c read_file")
+              t = "/* " + MARK + " */\n" + t
+              save("runtime/src/module.c", t)
 
           # ---------------------------------------------------------------- opengl32.h / opengl32.c: ES 1.1 instead of vitaGL
           t = load("shim/include/opengl32.h")
@@ -1934,7 +2016,7 @@ jobs:
               save("shim/src/platform_sdl.c", t)
 
           print("cod-vita patched for iOS 7+ armv7")
-          EOF_COD_13
+          EOF_COD_14
           chmod +x ios-legacy/scripts/*.sh ios-legacy/scripts/*.py
           python3 -I ios-legacy/scripts/gen_resources.py ios-legacy/resources
           python3 -I ios-legacy/scripts/patch_cod.py .
