@@ -470,6 +470,7 @@ jobs:
            */
           #import <UIKit/UIKit.h>
           #import <Foundation/Foundation.h>
+          #import <objc/runtime.h>
 
           #include <SDL.h>
           #include <mach/mach_time.h>
@@ -613,6 +614,46 @@ jobs:
                   sigaction(sigs[i], &sa, NULL);
           }
 
+          /* ---- iOS 6 compatibility shims + ObjC exception logging ------------------------------ */
+          static void noop_imp(id self, SEL _cmd) { (void)self; (void)_cmd; }
+          static double scale_imp(id self, SEL _cmd) { (void)_cmd; return (double)[(UIScreen *)self scale]; }
+          static CGRect nbounds_imp(id self, SEL _cmd)
+          {
+              (void)_cmd;
+              UIScreen *s = (UIScreen *)self;
+              CGRect b = [s bounds];
+              CGFloat k = [s scale];
+              return CGRectMake(0, 0, b.size.width * k, b.size.height * k);
+          }
+          static BOOL contains_imp(id self, SEL _cmd, NSString *o) { (void)_cmd; return [(NSString *)self rangeOfString:o].location != NSNotFound; }
+
+          static void add_missing(Class c, const char *sel, IMP imp, const char *types)
+          {
+              SEL s = sel_registerName(sel);
+              if (!class_respondsToSelector(c, s)) {
+                  class_addMethod(c, s, imp, types);
+                  rt_log("compat: added missing -[%s %s]", class_getName(c), sel);
+              }
+          }
+
+          static void exception_handler(NSException *e)
+          {
+              rt_log("OBJC EXCEPTION: %s: %s", [[e name] UTF8String], [[e reason] UTF8String]);
+              NSArray *a = [e callStackReturnAddresses];
+              for (NSUInteger i = 0; i < a.count && i < 24; i++)
+                  rt_log("  frame %u: %p", (unsigned)i, (void *)[a[i] unsignedLongValue]);
+              rt_log_flush();
+          }
+
+          static void install_compat(void)
+          {
+              NSSetUncaughtExceptionHandler(exception_handler);
+              add_missing([UIViewController class], "setNeedsStatusBarAppearanceUpdate", (IMP)noop_imp, "v@:");
+              add_missing([UIScreen class], "nativeScale", (IMP)scale_imp, "d@:");
+              add_missing([UIScreen class], "nativeBounds", (IMP)nbounds_imp, "{CGRect={CGPoint=dd}{CGSize=dd}}@:");
+              add_missing([NSString class], "containsString:", (IMP)contains_imp, "c@:@");
+          }
+
           static void ios_prepare(void)
           {
               @autoreleasepool {
@@ -646,9 +687,11 @@ jobs:
                   h &= ~1;
                   char args[256];
                   snprintf(args, sizeof(args),
-                           "+set com_hunkMegs 96 +set r_flares 0 +set r_mode -1 +set r_customwidth %d +set r_customheight %d "
+                           "+set com_hunkMegs %d +set r_flares 0 +set r_mode -1 +set r_customwidth %d +set r_customheight %d "
                            "+set r_fullscreen 1 +set r_picmip 1",
-                           w, h);
+                           [[NSProcessInfo processInfo] physicalMemory] < (400ull << 20) ? 64 : 96, w, h);
+                  if ([[NSProcessInfo processInfo] physicalMemory] < (400ull << 20))
+                      setenv("COD_GUEST_MB", "128", 0);   /* low-RAM iPads (iPad 2 / mini): keep the address space small */
                   setenv("COD_DEFAULT_ARGS", args, 0);
                   /* flush every log line (a crash must not eat the tail) unless the user chose otherwise */
                   setenv("COD_LOG_SYNC", "1", 0);
@@ -712,6 +755,7 @@ jobs:
           int SDL_main(int argc, char **argv)
           {
               install_crash_handler();
+              install_compat();
               ios_prepare();
               MainArgs a = { argc, argv, 0 };
               void *stk = mmap(NULL, BIG_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
