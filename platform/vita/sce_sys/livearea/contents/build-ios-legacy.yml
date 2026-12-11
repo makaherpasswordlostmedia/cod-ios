@@ -1,0 +1,2266 @@
+name: Build Call of Duty (iOS 6+ armv7)
+# Self-contained: this single file generates everything under ios-legacy/ and patches the cod-vita sources.
+# Drop it into .github/workflows/ of the cod-vita repo (use a PRIVATE repo: the build contains code recompiled
+# from your own game files, and Actions artifacts of a public repo can be downloaded by anyone logged in).
+#
+# Game binaries (your own legal copy, 1.3 / no copy protection): either commit CoDSP.exe, gamex86.dll,
+# cgamex86.dll and uix86.dll to gamedata/pc/, or set the repository secret COD_BINARIES_URL to a direct link
+# of a zip that contains them.
+#
+# On the device the whole game folder (CoDSP.exe, DLLs, main/*.pk3 ...) goes to  <app Documents>/cod1/pc
+# (iTunes file sharing) or, jailbroken, to /var/mobile/Documents/cod1/pc. Log: cod1/cod1.log next to it.
+on:
+  workflow_dispatch:
+    inputs:
+      opt:
+        description: "Optimization of the generated code"
+        default: "-O2"
+      x87_float:
+        description: "Single-precision x87 registers (faster, as on the Vita)"
+        type: boolean
+        default: true
+permissions: { contents: read }
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      COD_BINARIES_URL: ${{ secrets.COD_BINARIES_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+      - name: Host tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y build-essential cmake ninja-build curl zip unzip xz-utils bzip2 git patch python3-pip
+          python3 -m pip install --break-system-packages capstone || python3 -m pip install capstone
+      - name: Game binaries
+        run: |
+          set -euo pipefail
+          D=gamedata/pc; mkdir -p "$D"
+          have() { for f in CoDSP.exe gamex86.dll cgamex86.dll uix86.dll; do [ -f "$D/$f" ] || return 1; done; }
+          if ! have && [ -n "${COD_BINARIES_URL:-}" ]; then
+            URL="$COD_BINARIES_URL"
+            GID="$(printf '%s' "$URL" | sed -nE 's#.*drive\.google\.com/.*(/d/|[?&]id=)([A-Za-z0-9_-]{20,}).*#\2#p' | head -n1)"
+            [ -z "$GID" ] && printf '%s' "$URL" | grep -qE '^[A-Za-z0-9_-]{25,}$' && GID="$URL"
+            [ -n "$GID" ] && URL="https://drive.usercontent.google.com/download?id=$GID&export=download&confirm=t"
+            curl -fsSL "$URL" -o /tmp/cod_bin.zip
+            ls -l /tmp/cod_bin.zip; file /tmp/cod_bin.zip
+            unzip -l /tmp/cod_bin.zip || { echo "::error::downloaded file is not a zip (Drive link not public / wrong link?). First bytes:"; head -c 300 /tmp/cod_bin.zip; echo; exit 1; }
+            for f in CoDSP.exe gamex86.dll cgamex86.dll uix86.dll; do unzip -C -o -j /tmp/cod_bin.zip "*$f" -d "$D" >/dev/null || true; done
+            for f in CoDSP.exe gamex86.dll cgamex86.dll uix86.dll; do
+              m="$(find "$D" -maxdepth 1 -iname "$f" | head -n1)"; [ -n "$m" ] && [ "$m" != "$D/$f" ] && mv "$m" "$D/$f" || true
+            done
+          fi
+          have || { echo "::error::CoDSP.exe, gamex86.dll, cgamex86.dll, uix86.dll not found in gamedata/pc and COD_BINARIES_URL is not set/valid"; exit 1; }
+          ls -l "$D"
+          python3 -I - <<'EOF_PE'
+          import struct
+          d = open("gamedata/pc/CoDSP.exe", "rb").read(4096)
+          pe = struct.unpack_from("<I", d, 0x3c)[0]
+          print("CoDSP.exe TimeDateStamp: 0x%08X (1.3 = 0x40443FDA)" % struct.unpack_from("<I", d, pe + 8)[0])
+          EOF_PE
+      - name: Generate ios-legacy files + patch cod-vita sources
+        run: |
+          set -euo pipefail
+          mkdir -p ios-legacy/cmake ios-legacy/patches ios-legacy/include ios-legacy/src ios-legacy/resources ios-legacy/scripts
+          cat > ios-legacy/CMakeLists.txt <<'EOF_COD_0'
+          # Call of Duty (cod-vita static recompilation) - iOS 6+ / armv7 (32-bit) build.
+          # Cross-compiled from Linux with the Theos LLVM toolchain + iPhoneOS 9.3 SDK, no Xcode needed.
+          #   python3 -I ios-legacy/scripts/patch_cod.py
+          #   ios-legacy/scripts/fetch_sdl.sh
+          #   cmake -S ios-legacy -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=ios-legacy/cmake/ios-armv7-toolchain.cmake
+          cmake_minimum_required(VERSION 3.20)
+          project(cod_ios_legacy C OBJC)
+
+          foreach(L C OBJC)
+            set(CMAKE_${L}_CREATE_STATIC_LIBRARY "<CMAKE_AR> qc <TARGET> <LINK_FLAGS> <OBJECTS>" "<CMAKE_RANLIB> <TARGET>")
+          endforeach()
+
+          set(CMAKE_C_STANDARD 11)
+          set(CMAKE_C_STANDARD_REQUIRED ON)
+          set(CMAKE_C_EXTENSIONS ON)
+          set(CMAKE_POSITION_INDEPENDENT_CODE OFF)
+          set(CMAKE_BUILD_TYPE Release CACHE STRING "")
+
+          get_filename_component(COD_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+          set(IOS_DIR "${CMAKE_CURRENT_LIST_DIR}")
+
+          # ---- SDL2: UIKit + OpenGL ES + CoreAudio, static. No Metal (A5/A6 and iOS 7 have none).
+          set(SDL_DIR "${IOS_DIR}/third_party/SDL")
+          if(NOT EXISTS "${SDL_DIR}/CMakeLists.txt")
+            message(FATAL_ERROR "Missing ${SDL_DIR}. Run ios-legacy/scripts/fetch_sdl.sh first.")
+          endif()
+          set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+          set(SDL_STATIC ON  CACHE BOOL "" FORCE)
+          set(SDL_TEST OFF CACHE BOOL "" FORCE)
+          set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+          set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+          set(SDL2_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
+          set(SDL_METAL OFF CACHE BOOL "" FORCE)
+          set(SDL_RENDER_METAL OFF CACHE BOOL "" FORCE)
+          set(SDL_VULKAN OFF CACHE BOOL "" FORCE)
+          set(SDL_HAPTIC OFF CACHE BOOL "" FORCE)
+          set(SDL_HIDAPI OFF CACHE BOOL "" FORCE)
+          set(SDL_AUDIO ON CACHE BOOL "" FORCE)
+          set(SDL_OPENGLES ON CACHE BOOL "" FORCE)
+          add_subdirectory("${SDL_DIR}" "${CMAKE_BINARY_DIR}/SDL2" EXCLUDE_FROM_ALL)
+
+          # ---- the recompiled game: generated from the user's own CoDSP.exe + DLLs -------------------------------
+          set(COD_DIR "${COD_ROOT}/gamedata/pc" CACHE PATH "Game directory (CoDSP.exe, gamex86.dll, cgamex86.dll, uix86.dll)")
+          foreach(f CoDSP.exe gamex86.dll cgamex86.dll uix86.dll)
+            if(NOT EXISTS "${COD_DIR}/${f}")
+              message(FATAL_ERROR "${f} not found in ${COD_DIR}")
+            endif()
+          endforeach()
+          # same guest bases as the root CMakeLists.txt
+          set(COD_MODULES
+              "${COD_DIR}/CoDSP.exe"
+              "${COD_DIR}/gamex86.dll@01870000"
+              "${COD_DIR}/cgamex86.dll@01B60000"
+              "${COD_DIR}/uix86.dll@01DE0000")
+          set(COD_PORT_VERSION "0.1.0")
+
+          find_program(COD_HOST_PYTHON NAMES python3 python REQUIRED)
+          set(GEN_DIR "${CMAKE_BINARY_DIR}/gen")
+          message(STATUS "Recompiling ${COD_DIR}")
+          execute_process(
+            COMMAND ${CMAKE_COMMAND} -E env "COD_PROBES="
+                    "${COD_HOST_PYTHON}" "${COD_ROOT}/tools/recomp/gen.py" "${GEN_DIR}" ${COD_MODULES}
+            RESULT_VARIABLE GEN_RESULT
+            OUTPUT_VARIABLE GEN_OUTPUT
+            ERROR_VARIABLE GEN_ERROR)
+          if(NOT GEN_RESULT EQUAL 0)
+            message(FATAL_ERROR "recompiler failed:\n${GEN_OUTPUT}\n${GEN_ERROR}")
+          endif()
+          message(STATUS "${GEN_OUTPUT}")
+          file(STRINGS "${GEN_DIR}/files.txt" GEN_FILES)
+          list(TRANSFORM GEN_FILES PREPEND "${GEN_DIR}/")
+
+          set(COD_RECOMP_OPT "-O2" CACHE STRING "Optimization flag of the generated code")
+          option(COD_X87_FLOAT "Single-precision x87 registers (as on the Vita: faster on the Cortex-A8/A9, inexact)" ON)
+
+          set(COD_COMMON_FLAGS -include "${IOS_DIR}/include/ios_compat.h" -fwrapv -fno-strict-aliasing -fsigned-char -w)
+
+          add_library(cod_recomp STATIC ${GEN_FILES})
+          target_include_directories(cod_recomp PUBLIC "${COD_ROOT}/runtime/include" "${GEN_DIR}")
+          target_compile_options(cod_recomp PRIVATE ${COD_RECOMP_OPT} ${COD_COMMON_FLAGS})
+          if(COD_X87_FLOAT)
+            target_compile_definitions(cod_recomp PRIVATE COD_X87_FLOAT)
+          endif()
+
+          # ---- host side: runtime + Win32/GL/Miles shims + the iOS layer ----------------------------------------------
+          file(GLOB RUNTIME_SOURCES "${COD_ROOT}/runtime/src/*.c")
+          file(GLOB SHIM_SOURCES "${COD_ROOT}/shim/src/*.c")
+          list(FILTER SHIM_SOURCES EXCLUDE REGEX "platform_vita\\.c$")
+          set(IOS_SOURCES
+              "${IOS_DIR}/src/ios_support.m"
+              "${IOS_DIR}/src/ios_touch.c"
+              "${IOS_DIR}/src/ci_path.c"
+              "${IOS_DIR}/src/gles1_compat.c")
+
+          add_executable(CallOfDuty ${RUNTIME_SOURCES} ${SHIM_SOURCES} ${IOS_SOURCES})
+          target_include_directories(CallOfDuty PRIVATE
+            "${COD_ROOT}/runtime/include" "${COD_ROOT}/shim/include" "${IOS_DIR}/include" "${GEN_DIR}"
+            "${SDL_DIR}/include" "${SDL_DIR}/include/SDL2")
+          target_compile_options(CallOfDuty PRIVATE -O2 ${COD_COMMON_FLAGS})
+          target_compile_definitions(CallOfDuty PRIVATE COD_PORT_VERSION="${COD_PORT_VERSION}")
+
+          target_link_libraries(CallOfDuty PRIVATE cod_recomp SDL2main SDL2-static
+            "-framework UIKit" "-framework Foundation" "-framework OpenGLES" "-framework QuartzCore"
+            "-framework CoreGraphics" "-framework AudioToolbox" "-framework CoreAudio" "-framework CoreMotion"
+            "-framework CoreFoundation" "-framework AVFoundation" "-framework CoreVideo" "-framework CoreMedia"
+            "-weak_framework GameController" "-Wl,-dead_strip" "-Wl,-map,${CMAKE_BINARY_DIR}/CallOfDuty.map")
+          EOF_COD_0
+          cat > ios-legacy/cmake/ios-armv7-toolchain.cmake <<'EOF_COD_1'
+          # Toolchain: iOS armv7 (min iOS 7.0) cross-compiled from Linux.
+          # Needs: L1ghtmann LLVM iOS toolchain (Theos) + iPhoneOS 9.3 SDK.
+          #   IOS_TOOLCHAIN_BIN  = <theos>/toolchain/linux/iphone/bin   (or set THEOS)
+          #   IOS_SDK            = <theos>/sdks/iPhoneOS9.3.sdk          (or set THEOS)
+          # CMake's own iOS platform module needs an Apple SDK name (fails on Linux): use Darwin and flag IOS ourselves.
+          set(CMAKE_SYSTEM_NAME Darwin)
+          set(IOS TRUE)
+          set(CMAKE_SYSTEM_PROCESSOR armv7)
+          set(CMAKE_OSX_ARCHITECTURES armv7 CACHE STRING "" FORCE)
+
+          if(NOT IOS_TOOLCHAIN_BIN)
+            if(DEFINED ENV{IOS_TOOLCHAIN_BIN})
+              set(IOS_TOOLCHAIN_BIN $ENV{IOS_TOOLCHAIN_BIN})
+            elseif(DEFINED ENV{THEOS})
+              set(IOS_TOOLCHAIN_BIN $ENV{THEOS}/toolchain/linux/iphone/bin)
+            endif()
+          endif()
+          if(NOT IOS_SDK)
+            if(DEFINED ENV{IOS_SDK})
+              set(IOS_SDK $ENV{IOS_SDK})
+            elseif(DEFINED ENV{THEOS})
+              set(IOS_SDK $ENV{THEOS}/sdks/iPhoneOS9.3.sdk)
+            endif()
+          endif()
+          if(NOT IOS_TOOLCHAIN_BIN OR NOT IOS_SDK)
+            message(FATAL_ERROR "Set THEOS, or IOS_TOOLCHAIN_BIN and IOS_SDK")
+          endif()
+
+          set(CMAKE_SYSROOT ${IOS_SDK})
+          set(CMAKE_OSX_SYSROOT ${IOS_SDK} CACHE PATH "" FORCE)
+          set(CMAKE_C_COMPILER   ${IOS_TOOLCHAIN_BIN}/clang)
+          set(CMAKE_CXX_COMPILER ${IOS_TOOLCHAIN_BIN}/clang++)
+          set(CMAKE_OBJC_COMPILER   ${IOS_TOOLCHAIN_BIN}/clang)
+          set(CMAKE_OBJCXX_COMPILER ${IOS_TOOLCHAIN_BIN}/clang++)
+          foreach(L C CXX OBJC OBJCXX)
+            set(CMAKE_${L}_COMPILER_WORKS TRUE)
+            set(CMAKE_${L}_COMPILER_TARGET armv7-apple-ios6.0)
+          endforeach()
+          find_program(IOS_AR     NAMES llvm-ar ar         HINTS ${IOS_TOOLCHAIN_BIN} NO_DEFAULT_PATH)
+          find_program(IOS_RANLIB NAMES llvm-ranlib ranlib HINTS ${IOS_TOOLCHAIN_BIN} NO_DEFAULT_PATH)
+          find_program(IOS_AR     NAMES llvm-ar ar)
+          find_program(IOS_RANLIB NAMES llvm-ranlib ranlib)
+          set(CMAKE_AR ${IOS_AR} CACHE FILEPATH "" FORCE)
+          set(CMAKE_RANLIB ${IOS_RANLIB} CACHE FILEPATH "" FORCE)
+
+          # Optional: ld64 (cctools-port / ld64.lld) if clang can't find the linker itself.
+          if(DEFINED ENV{IOS_LD})
+            set(_ld "-fuse-ld=$ENV{IOS_LD}")
+          endif()
+
+          # 9.3 SDK module maps confuse modern clang.
+          set(_common "-arch armv7 -miphoneos-version-min=6.0 -isysroot ${IOS_SDK} -fno-modules -fno-implicit-modules -fno-implicit-module-maps -Wno-deprecated-declarations -Wno-error")
+          set(CMAKE_C_FLAGS_INIT   "${_common}")
+          # Toolchain's libc++ 19 headers lack __config_site; use the SDK's own libc++ headers (match the SDK's libc++.dylib).
+          set(_cxxinc "")
+          if(EXISTS ${IOS_SDK}/usr/include/c++/v1)
+            set(_cxxinc "-nostdinc++ -isystem ${IOS_SDK}/usr/include/c++/v1")
+          endif()
+          set(CMAKE_CXX_FLAGS_INIT "${_common} -stdlib=libc++ ${_cxxinc}")
+          set(CMAKE_OBJC_FLAGS_INIT   "${_common}")
+          set(CMAKE_OBJCXX_FLAGS_INIT "${_common} -stdlib=libc++ ${_cxxinc}")
+          set(CMAKE_EXE_LINKER_FLAGS_INIT "-arch armv7 -miphoneos-version-min=6.0 -isysroot ${IOS_SDK} ${_ld}")
+          # Platform/Darwin.cmake forces libtool for static libs (absent on Linux) and overwrites anything set here,
+          # which made EVERY try_compile (check_function_exists, pthreads, ...) fail. A rules override is loaded after
+          # the platform module and is propagated into try_compile projects, so use plain ar+ranlib there.
+          set(CMAKE_USER_MAKE_RULES_OVERRIDE ${CMAKE_CURRENT_LIST_DIR}/ios-rules-override.cmake)
+          set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+          set(CMAKE_FIND_ROOT_PATH ${IOS_SDK})
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          EOF_COD_1
+          cat > ios-legacy/cmake/ios-rules-override.cmake <<'EOF_COD_2'
+          foreach(L C CXX OBJC OBJCXX)
+            set(CMAKE_${L}_CREATE_STATIC_LIBRARY "<CMAKE_AR> qc <TARGET> <LINK_FLAGS> <OBJECTS>" "<CMAKE_RANLIB> <TARGET>")
+          endforeach()
+          EOF_COD_2
+          cat > ios-legacy/patches/sdl2-ios7.patch <<'EOF_COD_3'
+          diff -ruN a/CMakeLists.txt b/CMakeLists.txt
+          --- a/CMakeLists.txt	2026-11-10 05:41:22.490892773 +0000
+          +++ b/CMakeLists.txt	2026-11-10 05:41:22.495429990 +0000
+          @@ -2095,7 +2095,7 @@
+             # !!! FIXME: we need Carbon for some very old API calls in
+             # !!! FIXME:  src/video/cocoa/SDL_cocoakeyboard.c, but we should figure out
+             # !!! FIXME:  how to dump those.
+          -  if(MACOS)
+          +  if(MACOS AND NOT IOS)
+               set(SDL_FRAMEWORK_COCOA 1)
+               set(SDL_FRAMEWORK_CARBON 1)
+             endif()
+          @@ -2140,8 +2140,9 @@
+             if(SDL_JOYSTICK)
+               file(GLOB MFI_JOYSTICK_SOURCES ${SDL2_SOURCE_DIR}/src/joystick/iphoneos/*.m)
+               if(IOS OR TVOS OR VISIONOS OR WATCHOS)
+          -      file(GLOB JOYSTICK_SOURCES ${SDL2_SOURCE_DIR}/src/joystick/steam/*.c)
+          -      set(SDL_JOYSTICK_MFI 1)
+          +      file(GLOB JOYSTICK_SOURCES ${SDL2_SOURCE_DIR}/src/joystick/steam/*.c ${SDL2_SOURCE_DIR}/src/joystick/dummy/*.c)
+          +      set(SDL_JOYSTICK_DUMMY 1)
+          +      set(MFI_JOYSTICK_SOURCES "")
+                 if(IOS OR VISIONOS OR WATCHOS)
+                   set(SDL_FRAMEWORK_COREMOTION 1)
+                 endif()
+          @@ -2350,7 +2351,7 @@
+             endif()
+             if(SDL_FRAMEWORK_COREMOTION)
+               list(APPEND PKGCONFIG_LDFLAGS "-Wl,-framework,CoreMotion")
+          -    list(APPEND CMAKE_LIBS "$<LINK_LIBRARY:FRAMEWORK,Coremotion>")
+          +    list(APPEND CMAKE_LIBS "$<LINK_LIBRARY:FRAMEWORK,CoreMotion>")
+             endif()
+             if(SDL_FRAMEWORK_FOUNDATION)
+               list(APPEND PKGCONFIG_LDFLAGS "-Wl,-framework,Foundation")
+          diff -ruN a/src/audio/coreaudio/SDL_coreaudio.m b/src/audio/coreaudio/SDL_coreaudio.m
+          --- a/src/audio/coreaudio/SDL_coreaudio.m	2026-11-10 05:41:22.501202592 +0000
+          +++ b/src/audio/coreaudio/SDL_coreaudio.m	2026-11-10 10:46:57.243164976 +0000
+          @@ -418,22 +418,22 @@
+                       options |= 0x4; /* AVAudioSessionCategoryOptionAllowBluetooth; */
+                   }
+                   if (category == AVAudioSessionCategoryPlayAndRecord) {
+          -            options |= AVAudioSessionCategoryOptionAllowBluetoothA2DP |
+          -                       AVAudioSessionCategoryOptionAllowAirPlay;
+          +            options |= 0x20 /* AllowBluetoothA2DP, iOS 10 */ |
+          +                       0x40 /* AllowAirPlay, iOS 10 */;
+                   }
+                   if (category == AVAudioSessionCategoryPlayback ||
+                       category == AVAudioSessionCategoryPlayAndRecord) {
+                       options |= AVAudioSessionCategoryOptionDuckOthers;
+                   }
+           
+          -        if ([session respondsToSelector:@selector(setCategory:mode:options:error:)]) {
+          +        if ([session respondsToSelector:@selector(setCategory:withOptions:error:)]) {
+                       if (![session.category isEqualToString:category] || session.categoryOptions != options) {
+                           /* Stop the current session so we don't interrupt other application audio */
+                           pause_audio_devices();
+                           [session setActive:NO error:nil];
+                           session_active = NO;
+           
+          -                if (![session setCategory:category mode:mode options:options error:&err]) {
+          +                if (![session setCategory:category withOptions:options error:&err] /* mode variant is iOS 10+ */) {
+                               NSString *desc = err.description;
+                               SDL_SetError("Could not set Audio Session category: %s", desc.UTF8String);
+                               return NO;
+          diff -ruN a/src/joystick/SDL_joystick.c b/src/joystick/SDL_joystick.c
+          --- a/src/joystick/SDL_joystick.c	2026-11-10 05:41:22.274892760 +0000
+          +++ b/src/joystick/SDL_joystick.c	2026-11-10 05:41:22.338892764 +0000
+          @@ -73,9 +73,6 @@
+           #ifdef SDL_JOYSTICK_IOKIT
+               &SDL_DARWIN_JoystickDriver,
+           #endif
+          -#if (defined(__MACOSX__) || defined(__IPHONEOS__) || defined(__TVOS__)) && !defined(SDL_JOYSTICK_DISABLED)
+          -    &SDL_IOS_JoystickDriver,
+          -#endif
+           #ifdef SDL_JOYSTICK_ANDROID
+               &SDL_ANDROID_JoystickDriver,
+           #endif
+          @@ -3594,3 +3591,6 @@
+           }
+           
+           /* vi: set ts=4 sw=4 expandtab: */
+          +
+          +/* iOS build without the MFi driver: satisfy SDL_uikitview.m */
+          +int SDL_AppleTVRemoteOpenedAsJoystick = 0;
+          diff -ruN a/src/misc/ios/SDL_sysurl.m b/src/misc/ios/SDL_sysurl.m
+          --- a/src/misc/ios/SDL_sysurl.m	2026-11-10 05:41:21.898892738 +0000
+          +++ b/src/misc/ios/SDL_sysurl.m	2026-11-10 05:41:22.122892751 +0000
+          @@ -32,7 +32,7 @@
+                       return SDL_SetError("No handler registered for this type of URL");
+                   }
+                   if (@available(iOS 10.0, tvOS 10.0, *)) {
+          -            [[UIApplication sharedApplication] openURL:nsurl options:@{} completionHandler:^(BOOL success) {}];
+          +            [[UIApplication sharedApplication] openURL:nsurl];
+                   } else {
+                       #ifndef SDL_PLATFORM_VISIONOS   /* Fallback is never available in any version of VisionOS (but correct API always is). */
+                       [[UIApplication sharedApplication] openURL:nsurl];
+          diff -ruN a/src/video/uikit/SDL_uikitappdelegate.m b/src/video/uikit/SDL_uikitappdelegate.m
+          --- a/src/video/uikit/SDL_uikitappdelegate.m	2026-11-10 05:41:22.144030880 +0000
+          +++ b/src/video/uikit/SDL_uikitappdelegate.m	2026-11-10 05:41:22.146343310 +0000
+          @@ -34,7 +34,6 @@
+           #include "../../events/SDL_events_c.h"
+           
+           #if !TARGET_OS_TV
+          -#include <AvailabilityVersions.h>
+           
+           # ifndef __IPHONE_13_0
+           # define __IPHONE_13_0 130000
+          diff -ruN a/src/video/uikit/SDL_uikitmodes.m b/src/video/uikit/SDL_uikitmodes.m
+          --- a/src/video/uikit/SDL_uikitmodes.m	2026-11-10 05:41:22.163866508 +0000
+          +++ b/src/video/uikit/SDL_uikitmodes.m	2026-11-10 05:41:22.165778314 +0000
+          @@ -153,7 +153,7 @@
+                        * Estimate the DPI based on the screen scale multiplied by the base DPI for the device
+                        * type (e.g. based on iPhone 1 and iPad 1)
+                        */
+          -            float scale = (float)screen.nativeScale;
+          +            float scale = (float)([screen respondsToSelector:@selector(nativeScale)] ? screen.nativeScale : screen.scale); /* iOS 7: nativeScale is iOS 8+ */
+                       float defaultDPI;
+                       if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
+                           defaultDPI = 132.0f;
+          diff -ruN a/src/video/uikit/SDL_uikitviewcontroller.m b/src/video/uikit/SDL_uikitviewcontroller.m
+          --- a/src/video/uikit/SDL_uikitviewcontroller.m	2026-11-10 05:41:22.150892753 +0000
+          +++ b/src/video/uikit/SDL_uikitviewcontroller.m	2026-11-10 05:41:22.155932339 +0000
+          @@ -56,8 +56,8 @@
+           #pragma clang diagnostic push
+           #pragma clang diagnostic ignored "-Wunguarded-availability-new"
+                   if ([viewcontroller respondsToSelector:@selector(setNeedsUpdateOfHomeIndicatorAutoHidden)]) {
+          -            [viewcontroller setNeedsUpdateOfHomeIndicatorAutoHidden];
+          -            [viewcontroller setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+          +            [viewcontroller performSelector:@selector(setNeedsUpdateOfHomeIndicatorAutoHidden)];
+          +            [viewcontroller performSelector:@selector(setNeedsUpdateOfScreenEdgesDeferringSystemGestures)];
+                   }
+           #pragma clang diagnostic pop
+               }
+          @@ -123,6 +123,7 @@
+                    * To enable this on phones, you should add the following line to Info.plist:
+                    * <key>CADisableMinimumFrameDurationOnPhone</key> <true/>
+                    */
+          +#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 150000
+                   if (@available(iOS 15.0, tvOS 15.0, *)) {
+                       SDL_DisplayMode mode;
+                       if (SDL_GetDesktopDisplayMode(0, &mode) == 0 && mode.refresh_rate > 60.0f) {
+          @@ -132,6 +133,7 @@
+                           [displayLink addToRunLoop:NSRunLoop.currentRunLoop forMode:NSDefaultRunLoopMode];
+                       }
+                   }
+          +#endif
+               }
+               return self;
+           }
+          diff -ruN a/src/video/uikit/SDL_uikitwindow.m b/src/video/uikit/SDL_uikitwindow.m
+          --- a/src/video/uikit/SDL_uikitwindow.m	2026-11-10 05:41:22.130892752 +0000
+          +++ b/src/video/uikit/SDL_uikitwindow.m	2026-11-10 05:41:22.136189322 +0000
+          @@ -367,7 +367,7 @@
+               CGFloat scale = 1.0;
+           
+               if (window->flags & SDL_WINDOW_ALLOW_HIGHDPI) {
+          -        scale = windata.uiwindow.screen.nativeScale;
+          +        scale = [windata.uiwindow.screen respondsToSelector:@selector(nativeScale)] ? windata.uiwindow.screen.nativeScale : windata.uiwindow.screen.scale; /* iOS 7 */
+               }
+           
+               /* Integer truncation of fractional values matches SDL_uikitmetalview and
+          EOF_COD_3
+          cat > ios-legacy/include/ios_compat.h <<'EOF_COD_4'
+          /* Force-included (-include) into every translation unit of the iOS 6+ armv7 build.
+           *
+           * iOS 7 has no __thread (Apple's compilers only support TLS from iOS 9 / dyld 3rd-party TLV from iOS 8+),
+           * so the three thread-local variables of the runtime are turned into slots of a pthread_getspecific block.
+           * The declarations of those variables are removed from the sources by scripts/patch_cod.py; every use keeps
+           * compiling because the names below expand to an lvalue.
+           */
+          #ifndef COD_IOS_COMPAT_H
+          #define COD_IOS_COMPAT_H
+
+          #define COD_IOS_LEGACY 1
+
+          #include <pthread.h>
+          #include <stdint.h>
+
+          extern pthread_key_t cod_tls_key;
+          void *cod_tls_create(void);
+
+          static inline void *cod_tls_slot(int idx)
+          {
+              uintptr_t *s = (uintptr_t *)pthread_getspecific(cod_tls_key);
+              if (__builtin_expect(!s, 0))
+                  s = (uintptr_t *)cod_tls_create();
+              return &s[idx];
+          }
+
+          #define g_current_thunk   (*(uint32_t *)cod_tls_slot(0))
+          #define rt_eh_top         (*(RtEhFrame **)cod_tls_slot(1))
+          #define current_thread_id (*(uint32_t *)cod_tls_slot(2))
+
+          /* Monotonic microseconds (mach_absolute_time): iOS 7 has no clock_gettime. */
+          uint64_t cod_ios_now_us(void);
+
+          /* Set by the lifecycle watch while the app is in the background (GL must not be touched). */
+          extern volatile int cod_ios_background;
+          void ios_wait_foreground(void);
+          void ios_install_lifecycle_watch(void);
+
+          void cod_ci_fix(char *path);   /* ci_path.c */
+
+          /* ios_touch.c */
+          void ios_overlay_draw(void);
+          void ios_after_swap(void);
+          void ios_touch_release_all(void);
+
+          #endif
+          EOF_COD_4
+          cat > ios-legacy/src/ios_support.m <<'EOF_COD_5'
+          /* ios_support.m - iOS 6+ (armv7) glue for the cod-vita runtime.
+           *
+           *  - SDL_main: runs the game's main() on a big private stack (the UIKit main thread only has 1 MiB, the
+           *    recompiled code nests one C frame per guest call).
+           *  - thread-local slots without __thread (see ios_compat.h)
+           *  - data directory / working directory / default command line
+           *  - app lifecycle watch (no GL in the background)
+           *  - clock, __isPlatformVersionAtLeast stub
+           */
+          #import <UIKit/UIKit.h>
+          #import <Foundation/Foundation.h>
+
+          #include <SDL.h>
+          #include <mach/mach_time.h>
+          #include <pthread.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/mman.h>
+          #include <sys/stat.h>
+          #include <unistd.h>
+
+          /* ---- thread-local slots ------------------------------------------------- */
+
+          pthread_key_t cod_tls_key;
+
+          __attribute__((constructor)) static void cod_tls_init(void)
+          {
+              pthread_key_create(&cod_tls_key, free);
+          }
+
+          void *cod_tls_create(void)
+          {
+              uintptr_t *s = (uintptr_t *)calloc(8, sizeof(uintptr_t));
+              s[2] = 0x100u;   /* current_thread_id of the main thread; other threads set theirs at start */
+              pthread_setspecific(cod_tls_key, s);
+              return s;
+          }
+
+          /* ---- clock ---------------------------------------------------------------- */
+
+          uint64_t cod_ios_now_us(void)
+          {
+              static mach_timebase_info_data_t tb;
+              if (!tb.denom)
+                  mach_timebase_info(&tb);
+              return (mach_absolute_time() * tb.numer / tb.denom) / 1000ull;
+          }
+
+          /* ---- lifecycle ------------------------------------------------------------- */
+
+          volatile int cod_ios_background;
+
+          static int lifecycle_watch(void *userdata, SDL_Event *e)
+          {
+              (void)userdata;
+              switch (e->type) {
+              case SDL_APP_WILLENTERBACKGROUND:
+              case SDL_APP_DIDENTERBACKGROUND:
+                  cod_ios_background = 1;
+                  break;
+              case SDL_APP_WILLENTERFOREGROUND:
+              case SDL_APP_DIDENTERFOREGROUND:
+                  cod_ios_background = 0;
+                  break;
+              default:
+                  break;
+              }
+              return 1;
+          }
+
+          void ios_install_lifecycle_watch(void)
+          {
+              static int done;
+              if (!done) {
+                  done = 1;
+                  SDL_AddEventWatch(lifecycle_watch, NULL);
+              }
+          }
+
+          /* Called from platform_pump: while the app is in the background nothing may touch OpenGL ES. */
+          void ios_wait_foreground(void)
+          {
+              while (cod_ios_background) {
+                  SDL_Event ev;
+                  SDL_WaitEventTimeout(&ev, 100);
+              }
+          }
+
+          /* ---- data directory --------------------------------------------------------- */
+
+          static int has_game(const char *base)
+          {
+              char p[1200];
+              snprintf(p, sizeof(p), "%s/pc/codsp.exe", base);
+              cod_ci_fix(p);
+              return access(p, R_OK) == 0;
+          }
+
+          static void mkdir_p(const char *path)
+          {
+              char tmp[1200];
+              snprintf(tmp, sizeof(tmp), "%s", path);
+              for (char *p = tmp + 1; *p; p++) {
+                  if (*p == '/') {
+                      *p = 0;
+                      mkdir(tmp, 0755);
+                      *p = '/';
+                  }
+              }
+              mkdir(tmp, 0755);
+          }
+
+          /* Picks the folder that holds "pc/" (the game installation), makes it the working directory (all the
+           * "ux0:data/cod1/" paths of the Vita sources became relative paths) and prepares the default command line. */
+          static void ios_prepare(void)
+          {
+              @autoreleasepool {
+                  NSArray *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+                  NSString *doc = docs.count ? docs[0] : NSHomeDirectory();
+                  char app[1100];
+                  snprintf(app, sizeof(app), "%s/cod1", [doc fileSystemRepresentation]);
+
+                  const char *cands[] = { app, "/var/mobile/Documents/cod1", "/var/mobile/Media/cod1", "/var/mobile/cod1" };
+                  const char *pick = app;
+                  for (unsigned i = 0; i < sizeof(cands) / sizeof(cands[0]); i++)
+                      if (has_game(cands[i])) {
+                          pick = cands[i];
+                          break;
+                      }
+                  mkdir_p(pick);
+                  if (chdir(pick) != 0)
+                      chdir(app);
+
+                  [UIApplication sharedApplication].idleTimerDisabled = YES;
+
+                  /* Game resolution = screen size in points (no retina: the A5 cannot fill 2x), at most 800 wide. */
+                  CGRect b = [UIScreen mainScreen].bounds;
+                  int w = (int)(b.size.width > b.size.height ? b.size.width : b.size.height);
+                  int h = (int)(b.size.width > b.size.height ? b.size.height : b.size.width);
+                  if (w > 800) {
+                      h = h * 800 / w;
+                      w = 800;
+                  }
+                  w &= ~1;
+                  h &= ~1;
+                  char args[256];
+                  snprintf(args, sizeof(args),
+                           "+set com_hunkMegs 96 +set r_flares 0 +set r_mode -1 +set r_customwidth %d +set r_customheight %d "
+                           "+set r_fullscreen 1 +set r_picmip 1",
+                           w, h);
+                  setenv("COD_DEFAULT_ARGS", args, 0);
+                  /* The log lives next to the data (main.c opens "cod1.log" relative to the working directory). */
+              }
+          }
+
+          /* ---- entry point ------------------------------------------------------------- */
+
+          int cod_real_main(int argc, char **argv);   /* runtime/src/main.c: main() renamed by patch_cod.py */
+
+          typedef struct MainArgs {
+              int argc;
+              char **argv;
+              int ret;
+          } MainArgs;
+
+          static void main_tramp(void *p)
+          {
+              MainArgs *a = (MainArgs *)p;
+              a->ret = cod_real_main(a->argc, a->argv);
+          }
+
+          #define BIG_STACK (48u * 1024u * 1024u)
+
+          static void call_on_stack(void *top, void (*fn)(void *), void *arg)
+          {
+              /* armv7: switch sp, call, switch back. r4 keeps the old sp across the call (callee-saved). */
+              __asm__ volatile("mov r4, sp\n\t"
+                               "mov sp, %0\n\t"
+                               "mov r0, %2\n\t"
+                               "blx %1\n\t"
+                               "mov sp, r4\n\t"
+                               :
+                               : "r"(top), "r"(fn), "r"(arg)
+                               : "r0", "r1", "r2", "r3", "r4", "r12", "lr", "memory", "cc");
+          }
+
+          int SDL_main(int argc, char **argv)
+          {
+              ios_prepare();
+              MainArgs a = { argc, argv, 0 };
+              void *stk = mmap(NULL, BIG_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+              if (stk == MAP_FAILED) {
+                  main_tramp(&a);   /* tiny stack, best effort */
+                  return a.ret;
+              }
+              mprotect(stk, 4096, PROT_NONE);   /* guard page */
+              uintptr_t top = ((uintptr_t)stk + BIG_STACK - 64u) & ~(uintptr_t)7u;
+              call_on_stack((void *)top, main_tramp, &a);
+              return a.ret;
+          }
+
+          /* ---- compiler-rt stub ---------------------------------------------------------- */
+          /* ___isPlatformVersionAtLeast is emitted for @available() in SDL's UIKit backend; this bare cross toolchain
+           * has no compiler-rt archive. Answer from the running OS version. */
+          int32_t __isPlatformVersionAtLeast(int32_t platform, int32_t major, int32_t minor, int32_t subminor)
+          {
+              (void)platform;
+              NSString *sysVersion = [[UIDevice currentDevice] systemVersion];
+              NSArray *parts = [sysVersion componentsSeparatedByString:@"."];
+              int32_t rM = parts.count > 0 ? [parts[0] intValue] : 0;
+              int32_t rm = parts.count > 1 ? [parts[1] intValue] : 0;
+              int32_t rs = parts.count > 2 ? [parts[2] intValue] : 0;
+              if (rM != major) return rM > major;
+              if (rm != minor) return rm > minor;
+              return rs >= subminor;
+          }
+          EOF_COD_5
+          cat > ios-legacy/src/ios_touch.c <<'EOF_COD_6'
+          /* ios_touch.c - on-screen controls for the iPhone / iPad (OpenGL ES 1.1 overlay + multi-touch).
+           *
+           * In the menus the touches stay what SDL makes of them (mouse motion and clicks). In the game
+           * (pad_in_gameplay()):
+           *   - a finger that goes down on the left third is a floating stick (W A S D)
+           *   - a finger on a button presses that pad control (pad_input.c maps it to the game's default key)
+           *   - any other finger turns the view (relative mouse motion)
+           * The buttons are drawn on top of every frame just before the buffer swap.
+           */
+          #include "ios_compat.h"
+          #include "pad_input.h"
+          #include "platform.h"
+          #include "runtime.h"
+
+          #include <OpenGLES/ES1/gl.h>
+          #include <OpenGLES/ES1/glext.h>
+          #include <SDL.h>
+          #include <math.h>
+          #include <stdlib.h>
+          #include <string.h>
+
+          #ifndef GL_VERTEX_ARRAY_SIZE
+          #define GL_VERTEX_ARRAY_SIZE 0x807A
+          #define GL_VERTEX_ARRAY_TYPE 0x807B
+          #define GL_VERTEX_ARRAY_STRIDE 0x807C
+          #define GL_NORMAL_ARRAY_TYPE 0x807E
+          #define GL_NORMAL_ARRAY_STRIDE 0x807F
+          #define GL_COLOR_ARRAY_SIZE 0x8081
+          #define GL_COLOR_ARRAY_TYPE 0x8082
+          #define GL_COLOR_ARRAY_STRIDE 0x8083
+          #define GL_TEXTURE_COORD_ARRAY_SIZE 0x8088
+          #define GL_TEXTURE_COORD_ARRAY_TYPE 0x8089
+          #define GL_TEXTURE_COORD_ARRAY_STRIDE 0x808A
+          #define GL_VERTEX_ARRAY_POINTER 0x808E
+          #define GL_NORMAL_ARRAY_POINTER 0x808F
+          #define GL_COLOR_ARRAY_POINTER 0x8090
+          #define GL_TEXTURE_COORD_ARRAY_POINTER 0x8092
+          #endif
+
+          #define MAX_FINGERS 10
+
+          typedef struct Btn {
+              float x, y, r;        /* centre and radius (y and r in screen heights, x in screen widths) */
+              PadControl ctl;
+              const char *label;
+              int act;              /* 0 = pad control, 1 = key (code), 2 = mouse button (code) */
+              int code;
+              int menu;             /* also active/drawn outside gameplay */
+          } Btn;
+
+          #define A_PAD 0
+          #define A_KEY 1
+          #define A_MOUSE 2
+          static const Btn btns[] = {
+              { 0.90f, 0.62f, 0.125f, PAD_R, "FIRE", A_MOUSE, 0, 0 },
+              { 0.76f, 0.78f, 0.080f, PAD_L, "AIM", A_PAD, 0, 0 },
+              { 0.93f, 0.85f, 0.070f, PAD_CROSS, "JUMP", A_PAD, 0, 0 },
+              { 0.66f, 0.88f, 0.065f, PAD_CIRCLE, "DUCK", A_PAD, 0, 0 },
+              { 0.77f, 0.46f, 0.065f, PAD_SQUARE, "RLD", A_PAD, 0, 0 },
+              { 0.64f, 0.68f, 0.065f, PAD_TRIANGLE, "USE", A_PAD, 0, 0 },
+              { 0.94f, 0.37f, 0.060f, PAD_REAR_UP, "WPN", A_PAD, 0, 0 },
+              { 0.83f, 0.30f, 0.055f, PAD_REAR_DOWN, "MELEE", A_PAD, 0, 0 },
+              { 0.62f, 0.45f, 0.055f, PAD_DPAD_UP, "GREN", A_PAD, 0, 0 },
+              { 0.56f, 0.90f, 0.050f, PAD_DPAD_DOWN, "PRONE", A_PAD, 0, 0 },
+              { 0.06f, 0.10f, 0.075f, PAD_START, "ESC", A_KEY, 0x01, 1 },
+              { 0.18f, 0.10f, 0.075f, PAD_SELECT, "TAB", A_KEY, 0x0F, 0 },
+          };
+          #define NBTN ((int)(sizeof(btns) / sizeof(btns[0])))
+
+          enum { F_NONE, F_STICK, F_LOOK, F_BTN };
+
+          typedef struct Finger {
+              SDL_FingerID id;
+              int kind;
+              int btn;
+              float ox, oy;      /* stick origin / last look position (normalized) */
+          } Finger;
+
+          static Finger fingers[MAX_FINGERS];
+          static uint8_t btn_down[16];
+          static uint8_t stick_dir[4];   /* up down left right */
+          static float stick_ox, stick_oy;
+          static int stick_active;
+
+          static float aspect(void)
+          {
+              int w, h;
+              platform_get_drawable_size(&w, &h);
+              return h > 0 ? (float)w / (float)h : 1.5f;
+          }
+
+          static int hit_button(float nx, float ny)
+          {
+              float a = aspect();
+              int game = pad_in_gameplay();
+              for (int i = 0; i < NBTN; i++) {
+                  if (!game && !btns[i].menu)
+                      continue;
+                  float dx = (nx - btns[i].x) * a, dy = ny - btns[i].y;
+                  float r = btns[i].r * 1.25f;   /* forgiving */
+                  if (dx * dx + dy * dy <= r * r)
+                      return i;
+              }
+              return -1;
+          }
+
+          static void set_btn(int i, int down)
+          {
+              if (btn_down[i] == (uint8_t)down)
+                  return;
+              btn_down[i] = (uint8_t)down;
+              rt_log("touch: button %s %s", btns[i].label, down ? "down" : "up");
+              if (btns[i].act == A_KEY)
+                  pad_key((uint8_t)btns[i].code, down);
+              else if (btns[i].act == A_MOUSE)
+                  pad_mouse_button(btns[i].code, down);
+              else
+                  pad_control(btns[i].ctl, down);
+          }
+
+          static void set_stick(int up, int down, int left, int right)
+          {
+              const int want[4] = { up, down, left, right };
+              static const PadControl ctl[4] = { PAD_LSTICK_UP, PAD_LSTICK_DOWN, PAD_LSTICK_LEFT, PAD_LSTICK_RIGHT };
+              for (int i = 0; i < 4; i++)
+                  if (stick_dir[i] != (uint8_t)want[i]) {
+                      stick_dir[i] = (uint8_t)want[i];
+                      pad_control(ctl[i], want[i]);
+                  }
+          }
+
+          void ios_touch_release_all(void)
+          {
+              for (int i = 0; i < NBTN; i++)
+                  set_btn(i, 0);
+              set_stick(0, 0, 0, 0);
+              memset(fingers, 0, sizeof(fingers));
+              stick_active = 0;
+          }
+
+          static Finger *find_finger(SDL_FingerID id)
+          {
+              for (int i = 0; i < MAX_FINGERS; i++)
+                  if (fingers[i].kind != F_NONE && fingers[i].id == id)
+                      return &fingers[i];
+              return NULL;
+          }
+
+          static Finger *new_finger(SDL_FingerID id)
+          {
+              for (int i = 0; i < MAX_FINGERS; i++)
+                  if (fingers[i].kind == F_NONE) {
+                      memset(&fingers[i], 0, sizeof(fingers[i]));
+                      fingers[i].id = id;
+                      return &fingers[i];
+                  }
+              return NULL;
+          }
+
+          #define LOOK_COUNTS_PER_WIDTH 1500.0f
+          #define STICK_DEAD 0.045f
+
+          void ios_touch_event(const SDL_Event *e)
+          {
+              if (!pad_in_gameplay()) {
+                  /* menus: only the ESC button is ours, everything else stays a mouse click */
+                  if (e->type == SDL_FINGERDOWN) {
+                      int b = hit_button(e->tfinger.x, e->tfinger.y);
+                      if (b >= 0) {
+                          Finger *f = new_finger(e->tfinger.fingerId);
+                          if (f) {
+                              f->kind = F_BTN;
+                              f->btn = b;
+                              set_btn(b, 1);
+                          }
+                      }
+                  } else if (e->type == SDL_FINGERUP) {
+                      Finger *f = find_finger(e->tfinger.fingerId);
+                      if (f) {
+                          if (f->kind == F_BTN)
+                              set_btn(f->btn, 0);
+                          f->kind = F_NONE;
+                      }
+                  }
+                  return;
+              }
+              float nx = e->tfinger.x, ny = e->tfinger.y;
+              SDL_FingerID id = e->tfinger.fingerId;
+              float a = aspect();
+
+              if (e->type == SDL_FINGERDOWN) {
+                  Finger *f = new_finger(id);
+                  if (!f)
+                      return;
+                  int b = hit_button(nx, ny);
+                  if (b >= 0) {
+                      f->kind = F_BTN;
+                      f->btn = b;
+                      set_btn(b, 1);
+                  } else if (nx < 0.36f && !stick_active) {
+                      f->kind = F_STICK;
+                      stick_active = 1;
+                      stick_ox = nx;
+                      stick_oy = ny;
+                  } else {
+                      f->kind = F_LOOK;
+                      f->ox = nx;
+                      f->oy = ny;
+                  }
+                  return;
+              }
+
+              Finger *f = find_finger(id);
+              if (!f)
+                  return;
+
+              if (e->type == SDL_FINGERMOTION) {
+                  if (f->kind == F_LOOK) {
+                      g_mouse.dx += (int32_t)((nx - f->ox) * LOOK_COUNTS_PER_WIDTH);
+                      g_mouse.dy += (int32_t)((ny - f->oy) * LOOK_COUNTS_PER_WIDTH * a * 0.75f);
+                      f->ox = nx;
+                      f->oy = ny;
+                  } else if (f->kind == F_STICK) {
+                      float dx = (nx - stick_ox) * a, dy = ny - stick_oy;
+                      set_stick(dy < -STICK_DEAD, dy > STICK_DEAD, dx < -STICK_DEAD, dx > STICK_DEAD);
+                  } else if (f->kind == F_BTN) {
+                      /* sliding off a button lets go of it */
+                      if (hit_button(nx, ny) != f->btn) {
+                          set_btn(f->btn, 0);
+                          f->kind = F_LOOK;
+                          f->ox = nx;
+                          f->oy = ny;
+                      }
+                  }
+                  return;
+              }
+
+              if (e->type == SDL_FINGERUP) {
+                  if (f->kind == F_BTN)
+                      set_btn(f->btn, 0);
+                  else if (f->kind == F_STICK) {
+                      set_stick(0, 0, 0, 0);
+                      stick_active = 0;
+                  }
+                  f->kind = F_NONE;
+              }
+          }
+
+          /* ---- overlay ------------------------------------------------------------------ */
+
+          #define SEG 20
+          #define MAX_VERTS (NBTN * (SEG * 3 * 2 + 5 * 35 * 6 * 6) + 512)
+
+          typedef struct OV {
+              GLfloat x, y;
+              GLubyte r, g, b, a;
+          } OV;
+
+          static OV ov[MAX_VERTS];
+          static unsigned ov_n;
+
+          static void ov_tri(float x0, float y0, float x1, float y1, float x2, float y2, GLubyte r, GLubyte g, GLubyte b, GLubyte al)
+          {
+              if (ov_n + 3 > MAX_VERTS)
+                  return;
+              OV *p = &ov[ov_n];
+              p[0] = (OV){ x0, y0, r, g, b, al };
+              p[1] = (OV){ x1, y1, r, g, b, al };
+              p[2] = (OV){ x2, y2, r, g, b, al };
+              ov_n += 3;
+          }
+
+          static void ov_disc(float cx, float cy, float rad, GLubyte r, GLubyte g, GLubyte b, GLubyte al)
+          {
+              for (int i = 0; i < SEG; i++) {
+                  float a0 = (float)i * 6.2831853f / SEG, a1 = (float)(i + 1) * 6.2831853f / SEG;
+                  ov_tri(cx, cy, cx + cosf(a0) * rad, cy + sinf(a0) * rad, cx + cosf(a1) * rad, cy + sinf(a1) * rad, r, g, b, al);
+              }
+          }
+
+          static void ov_ring(float cx, float cy, float rad, float w, GLubyte r, GLubyte g, GLubyte b, GLubyte al)
+          {
+              for (int i = 0; i < SEG; i++) {
+                  float a0 = (float)i * 6.2831853f / SEG, a1 = (float)(i + 1) * 6.2831853f / SEG;
+                  float ro = rad, ri = rad - w;
+                  float x0o = cx + cosf(a0) * ro, y0o = cy + sinf(a0) * ro, x1o = cx + cosf(a1) * ro, y1o = cy + sinf(a1) * ro;
+                  float x0i = cx + cosf(a0) * ri, y0i = cy + sinf(a0) * ri, x1i = cx + cosf(a1) * ri, y1i = cy + sinf(a1) * ri;
+                  ov_tri(x0o, y0o, x1o, y1o, x0i, y0i, r, g, b, al);
+                  ov_tri(x1o, y1o, x1i, y1i, x0i, y0i, r, g, b, al);
+              }
+          }
+
+          typedef struct ArrSave {
+              GLboolean en;
+              GLint size, type, stride;
+              GLvoid *ptr;
+          } ArrSave;
+
+          /* tiny 5x7 font, rows top->bottom, bit4 = left column */
+          static const struct { char c; uint8_t r[7]; } font[] = {
+              {'A',{14,17,17,31,17,17,17}},{'B',{30,17,17,30,17,17,30}},{'C',{14,17,16,16,16,17,14}},
+              {'D',{30,17,17,17,17,17,30}},{'E',{31,16,16,30,16,16,31}},{'F',{31,16,16,30,16,16,16}},
+              {'G',{14,17,16,23,17,17,14}},{'I',{14,4,4,4,4,4,14}},{'J',{7,2,2,2,2,18,12}},
+              {'K',{17,18,20,24,20,18,17}},{'L',{16,16,16,16,16,16,31}},{'M',{17,27,21,21,17,17,17}},
+              {'N',{17,25,21,19,17,17,17}},{'O',{14,17,17,17,17,17,14}},{'P',{30,17,17,30,16,16,16}},
+              {'R',{30,17,17,30,20,18,17}},{'S',{15,16,16,14,1,1,30}},{'T',{31,4,4,4,4,4,4}},
+              {'U',{17,17,17,17,17,17,14}},{'W',{17,17,17,21,21,27,17}},
+          };
+
+          static void ov_text(const char *s, float cx, float cy, float h)
+          {
+              int n = (int)strlen(s);
+              float px = h / 7.0f, w = (float)n * 6.0f * px - px;
+              float x0 = cx - w * 0.5f, y0 = cy - h * 0.5f;
+              for (int k = 0; k < n; k++)
+                  for (unsigned f = 0; f < sizeof(font) / sizeof(font[0]); f++) {
+                      if (font[f].c != s[k])
+                          continue;
+                      for (int row = 0; row < 7; row++)
+                          for (int col = 0; col < 5; col++)
+                              if (font[f].r[row] & (16 >> col)) {
+                                  float x = x0 + ((float)k * 6.0f + (float)col) * px, y = y0 + (float)row * px;
+                                  ov_tri(x, y, x + px, y, x, y + px, 255, 255, 255, 235);
+                                  ov_tri(x + px, y, x + px, y + px, x, y + px, 255, 255, 255, 235);
+                              }
+                  }
+          }
+
+          #define OV_UNITS 2
+
+          void ios_overlay_draw(void)
+          {
+              static int off = -1;
+              if (off < 0)
+                  off = getenv("COD_NO_OVERLAY") != NULL;
+              int game = pad_in_gameplay();
+              if (off || cod_ios_background)
+                  return;
+              static int logged;
+              if (!logged) {
+                  logged = 1;
+                  rt_log("GL: vendor=%s renderer=%s version=%s", (const char *)glGetString(GL_VENDOR),
+                         (const char *)glGetString(GL_RENDERER), (const char *)glGetString(GL_VERSION));
+                  GLint v[4] = { 0 };
+                  GLint d = 0, s = 0, tu = 0, ts = 0;
+                  glGetIntegerv(GL_DEPTH_BITS, &d);
+                  glGetIntegerv(GL_STENCIL_BITS, &s);
+                  glGetIntegerv(GL_MAX_TEXTURE_UNITS, &tu);
+                  glGetIntegerv(GL_MAX_TEXTURE_SIZE, &ts);
+                  glGetIntegerv(GL_VIEWPORT, v);
+                  rt_log("GL: depth_bits=%d stencil_bits=%d tex_units=%d max_tex=%d viewport=%d,%d,%d,%d", d, s, tu, ts,
+                         v[0], v[1], v[2], v[3]);
+                  rt_log("GL: extensions=%s", (const char *)glGetString(GL_EXTENSIONS));
+              }
+              {
+                  static int last = -1;
+                  if (last != game) {
+                      last = game;
+                      rt_log("state: gameplay=%d", game);
+                  }
+              }
+
+              int dw, dh;
+              platform_get_drawable_size(&dw, &dh);
+              if (dw <= 0 || dh <= 0)
+                  return;
+              const float a = (float)dw / (float)dh;
+
+              /* geometry in a screen-height based space: x in [0, a], y in [0, 1] */
+              ov_n = 0;
+              for (int i = 0; i < NBTN; i++) {
+                  if (!game && !btns[i].menu)
+                      continue;
+                  float cx = btns[i].x * a, cy = btns[i].y, r = btns[i].r;
+                  int on = btn_down[i];
+                  ov_disc(cx, cy, r, 255, 255, 255, on ? 90 : 28);
+                  ov_ring(cx, cy, r, r * 0.09f, 255, 255, 255, on ? 200 : 90);
+                  ov_text(btns[i].label, cx, cy, r * (strlen(btns[i].label) > 4 ? 0.34f : 0.46f));
+              }
+              if (game && stick_active) {
+                  ov_ring(stick_ox * a, stick_oy, 0.12f, 0.01f, 255, 255, 255, 110);
+                  ov_disc(stick_ox * a, stick_oy, 0.05f, 255, 255, 255, 60);
+              }
+
+              /* ---- save the game's GL state ---- */
+              GLint vp[4], mm = GL_MODELVIEW, bsrc = GL_ONE, bdst = GL_ZERO, abuf = 0, atex = GL_TEXTURE0, ctex = GL_TEXTURE0, maxu = 2;
+              GLboolean cmask[4];
+              GLfloat col[4];
+              glGetIntegerv(GL_VIEWPORT, vp);
+              glGetIntegerv(GL_MATRIX_MODE, &mm);
+              glGetIntegerv(GL_BLEND_SRC, &bsrc);
+              glGetIntegerv(GL_BLEND_DST, &bdst);
+              glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &abuf);
+              glGetIntegerv(GL_ACTIVE_TEXTURE, &atex);
+              glGetIntegerv(GL_CLIENT_ACTIVE_TEXTURE, &ctex);
+              glGetIntegerv(GL_MAX_TEXTURE_UNITS, &maxu);
+              if (maxu > OV_UNITS)
+                  maxu = OV_UNITS;
+              glGetBooleanv(GL_COLOR_WRITEMASK, cmask);
+              glGetFloatv(GL_CURRENT_COLOR, col);
+
+              static const GLenum caps[] = { GL_DEPTH_TEST, GL_BLEND, GL_CULL_FACE, GL_ALPHA_TEST, GL_STENCIL_TEST,
+                                             GL_SCISSOR_TEST, GL_FOG, GL_LIGHTING, GL_CLIP_PLANE0 };
+              GLboolean capv[sizeof(caps) / sizeof(caps[0])];
+              for (unsigned i = 0; i < sizeof(caps) / sizeof(caps[0]); i++)
+                  capv[i] = glIsEnabled(caps[i]);
+
+              GLboolean tex2d[OV_UNITS];
+              ArrSave tc[OV_UNITS];
+              for (int u = 0; u < maxu; u++) {
+                  glActiveTexture(GL_TEXTURE0 + u);
+                  tex2d[u] = glIsEnabled(GL_TEXTURE_2D);
+                  glClientActiveTexture(GL_TEXTURE0 + u);
+                  tc[u].en = glIsEnabled(GL_TEXTURE_COORD_ARRAY);
+                  glGetIntegerv(GL_TEXTURE_COORD_ARRAY_SIZE, &tc[u].size);
+                  glGetIntegerv(GL_TEXTURE_COORD_ARRAY_TYPE, &tc[u].type);
+                  glGetIntegerv(GL_TEXTURE_COORD_ARRAY_STRIDE, &tc[u].stride);
+                  glGetPointerv(GL_TEXTURE_COORD_ARRAY_POINTER, &tc[u].ptr);
+              }
+              ArrSave av, ac, an;
+              av.en = glIsEnabled(GL_VERTEX_ARRAY);
+              glGetIntegerv(GL_VERTEX_ARRAY_SIZE, &av.size);
+              glGetIntegerv(GL_VERTEX_ARRAY_TYPE, &av.type);
+              glGetIntegerv(GL_VERTEX_ARRAY_STRIDE, &av.stride);
+              glGetPointerv(GL_VERTEX_ARRAY_POINTER, &av.ptr);
+              ac.en = glIsEnabled(GL_COLOR_ARRAY);
+              glGetIntegerv(GL_COLOR_ARRAY_SIZE, &ac.size);
+              glGetIntegerv(GL_COLOR_ARRAY_TYPE, &ac.type);
+              glGetIntegerv(GL_COLOR_ARRAY_STRIDE, &ac.stride);
+              glGetPointerv(GL_COLOR_ARRAY_POINTER, &ac.ptr);
+              an.en = glIsEnabled(GL_NORMAL_ARRAY);
+              an.size = 3;
+              glGetIntegerv(GL_NORMAL_ARRAY_TYPE, &an.type);
+              glGetIntegerv(GL_NORMAL_ARRAY_STRIDE, &an.stride);
+              glGetPointerv(GL_NORMAL_ARRAY_POINTER, &an.ptr);
+
+              /* ---- draw ---- */
+              glBindBuffer(GL_ARRAY_BUFFER, 0);
+              glViewport(0, 0, dw, dh);
+              glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+              glDisable(GL_DEPTH_TEST);
+              glDisable(GL_CULL_FACE);
+              glDisable(GL_ALPHA_TEST);
+              glDisable(GL_STENCIL_TEST);
+              glDisable(GL_SCISSOR_TEST);
+              glDisable(GL_FOG);
+              glDisable(GL_LIGHTING);
+              glDisable(GL_CLIP_PLANE0);
+              glEnable(GL_BLEND);
+              glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+              for (int u = 0; u < maxu; u++) {
+                  glActiveTexture(GL_TEXTURE0 + u);
+                  glDisable(GL_TEXTURE_2D);
+                  glClientActiveTexture(GL_TEXTURE0 + u);
+                  glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+              }
+              glDisableClientState(GL_NORMAL_ARRAY);
+              glEnableClientState(GL_VERTEX_ARRAY);
+              glEnableClientState(GL_COLOR_ARRAY);
+
+              glMatrixMode(GL_PROJECTION);
+              glPushMatrix();
+              glLoadIdentity();
+              glOrthof(0.0f, a, 1.0f, 0.0f, -1.0f, 1.0f);
+              glMatrixMode(GL_MODELVIEW);
+              glPushMatrix();
+              glLoadIdentity();
+
+              glVertexPointer(2, GL_FLOAT, (GLsizei)sizeof(OV), &ov[0].x);
+              glColorPointer(4, GL_UNSIGNED_BYTE, (GLsizei)sizeof(OV), &ov[0].r);
+              glDrawArrays(GL_TRIANGLES, 0, (GLsizei)ov_n);
+              {
+                  static int errs;
+                  GLenum e = glGetError();
+                  if (e != GL_NO_ERROR && errs++ < 10)
+                      rt_log("overlay: GL error 0x%04x", e);
+              }
+
+              glPopMatrix();
+              glMatrixMode(GL_PROJECTION);
+              glPopMatrix();
+              glMatrixMode((GLenum)mm);
+
+              /* ---- restore ---- */
+              for (unsigned i = 0; i < sizeof(caps) / sizeof(caps[0]); i++) {
+                  if (capv[i])
+                      glEnable(caps[i]);
+                  else
+                      glDisable(caps[i]);
+              }
+              glBlendFunc((GLenum)bsrc, (GLenum)bdst);
+              glViewport(vp[0], vp[1], vp[2], vp[3]);
+              glColorMask(cmask[0], cmask[1], cmask[2], cmask[3]);
+              glColor4f(col[0], col[1], col[2], col[3]);
+              for (int u = 0; u < maxu; u++) {
+                  glActiveTexture(GL_TEXTURE0 + u);
+                  if (tex2d[u])
+                      glEnable(GL_TEXTURE_2D);
+                  else
+                      glDisable(GL_TEXTURE_2D);
+                  glClientActiveTexture(GL_TEXTURE0 + u);
+                  if (tc[u].en)
+                      glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+                  else
+                      glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+                  if (tc[u].ptr)
+                      glTexCoordPointer(tc[u].size, (GLenum)tc[u].type, tc[u].stride, tc[u].ptr);
+              }
+              if (av.en) glEnableClientState(GL_VERTEX_ARRAY); else glDisableClientState(GL_VERTEX_ARRAY);
+              if (ac.en) glEnableClientState(GL_COLOR_ARRAY); else glDisableClientState(GL_COLOR_ARRAY);
+              if (an.en) glEnableClientState(GL_NORMAL_ARRAY); else glDisableClientState(GL_NORMAL_ARRAY);
+              if (av.ptr) glVertexPointer(av.size, (GLenum)av.type, av.stride, av.ptr);
+              if (ac.ptr) glColorPointer(ac.size, (GLenum)ac.type, ac.stride, ac.ptr);
+              if (an.ptr) glNormalPointer((GLenum)an.type, an.stride, an.ptr);
+              glClientActiveTexture((GLenum)ctex);
+              glActiveTexture((GLenum)atex);
+              glBindBuffer(GL_ARRAY_BUFFER, (GLuint)abuf);
+          }
+
+          /* After presentRenderbuffer the contents of the drawable are undefined on iOS (and the game only clears the
+           * colour buffer when it has no sky): clear it ourselves so old frames never show through. */
+          void ios_after_swap(void)
+          {
+              GLboolean sc = glIsEnabled(GL_SCISSOR_TEST);
+              GLboolean cm[4];
+              glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+              if (sc)
+                  glDisable(GL_SCISSOR_TEST);
+              glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+              glClear(GL_COLOR_BUFFER_BIT);
+              glColorMask(cm[0], cm[1], cm[2], cm[3]);
+              if (sc)
+                  glEnable(GL_SCISSOR_TEST);
+          }
+          EOF_COD_6
+          cat > ios-legacy/src/gles1_compat.c <<'EOF_COD_7'
+          /* gles1_compat.c - desktop OpenGL 1.x entry points on top of OpenGL ES 1.1 (iOS 6+, all armv7 devices).
+           *
+           * The game's renderer (Quake 3 derived) calls fixed-function desktop GL. On the Vita vitaGL provides that; here
+           * the host side is the native ES 1.1 driver. platform_gl_proc() (shim/src/opengl32.c asks for every gl* name)
+           * returns, per name, either the ES function itself (same prototype as the desktop one) or one of the wrappers
+           * below: double -> float entry points, immediate mode (glBegin/glEnd), GL_CLAMP, texture formats, GL_UNSIGNED_INT
+           * indices, GL_QUADS ... Names that are not in the table make opengl32.c log "not in the driver: does nothing".
+           */
+          #include <OpenGLES/ES1/gl.h>
+          #include <OpenGLES/ES1/glext.h>
+
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+
+          void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+          static int dbg(void)
+          {
+              static int v = -1;
+              if (v < 0)
+                  v = getenv("COD_GL_DEBUG") != NULL;
+              return v;
+          }
+
+          static void dbg_err(const char *where)
+          {
+              static int n;
+              if (!dbg() || n >= 60)
+                  return;
+              GLenum e = glGetError();
+              if (e != 0) {
+                  n++;
+                  rt_log("GLES1 error 0x%04x after %s", e, where);
+              }
+          }
+
+          /* ---- desktop-only enums the game uses -------------------------------------- */
+          #define D_GL_CLAMP 0x2900
+          #define D_GL_QUADS 0x0007
+          #define D_GL_QUAD_STRIP 0x0008
+          #define D_GL_POLYGON 0x0009
+          #define D_GL_UNSIGNED_INT 0x1405
+          #define D_GL_BGR 0x80E0
+          #define D_GL_BGRA 0x80E1
+          #define D_GL_RGB8 0x8051
+          #define D_GL_RGBA8 0x8058
+
+          #ifndef GL_VERTEX_ARRAY_SIZE
+          #define GL_VERTEX_ARRAY_SIZE 0x807A
+          #define GL_VERTEX_ARRAY_TYPE 0x807B
+          #define GL_VERTEX_ARRAY_STRIDE 0x807C
+          #define GL_NORMAL_ARRAY_TYPE 0x807E
+          #define GL_NORMAL_ARRAY_STRIDE 0x807F
+          #define GL_COLOR_ARRAY_SIZE 0x8081
+          #define GL_COLOR_ARRAY_TYPE 0x8082
+          #define GL_COLOR_ARRAY_STRIDE 0x8083
+          #define GL_TEXTURE_COORD_ARRAY_SIZE 0x8088
+          #define GL_TEXTURE_COORD_ARRAY_TYPE 0x8089
+          #define GL_TEXTURE_COORD_ARRAY_STRIDE 0x808A
+          #define GL_VERTEX_ARRAY_POINTER 0x808E
+          #define GL_NORMAL_ARRAY_POINTER 0x808F
+          #define GL_COLOR_ARRAY_POINTER 0x8090
+          #define GL_TEXTURE_COORD_ARRAY_POINTER 0x8092
+          #endif
+
+          typedef double D;   /* GLdouble */
+
+          /* ---- 1:1 desktop -> ES float --------------------------------------------------- */
+
+          static void w_glClearDepth(D d) { glClearDepthf((GLclampf)d); }
+          static void w_glDepthRange(D n, D f) { glDepthRangef((GLclampf)n, (GLclampf)f); }
+          static void w_glOrtho(D l, D r, D b, D t, D n, D f) { glOrthof((GLfloat)l, (GLfloat)r, (GLfloat)b, (GLfloat)t, (GLfloat)n, (GLfloat)f); }
+          static void w_glFrustum(D l, D r, D b, D t, D n, D f) { glFrustumf((GLfloat)l, (GLfloat)r, (GLfloat)b, (GLfloat)t, (GLfloat)n, (GLfloat)f); }
+          static void w_glRotated(D a, D x, D y, D z) { glRotatef((GLfloat)a, (GLfloat)x, (GLfloat)y, (GLfloat)z); }
+          static void w_glScaled(D x, D y, D z) { glScalef((GLfloat)x, (GLfloat)y, (GLfloat)z); }
+          static void w_glTranslated(D x, D y, D z) { glTranslatef((GLfloat)x, (GLfloat)y, (GLfloat)z); }
+
+          static void w_glLoadMatrixd(const D *m)
+          {
+              GLfloat f[16];
+              for (int i = 0; i < 16; i++)
+                  f[i] = (GLfloat)m[i];
+              glLoadMatrixf(f);
+          }
+
+          static void w_glMultMatrixd(const D *m)
+          {
+              GLfloat f[16];
+              for (int i = 0; i < 16; i++)
+                  f[i] = (GLfloat)m[i];
+              glMultMatrixf(f);
+          }
+
+          static void w_glClipPlane(GLenum plane, const D *e)
+          {
+              GLfloat f[4] = { (GLfloat)e[0], (GLfloat)e[1], (GLfloat)e[2], (GLfloat)e[3] };
+              glClipPlanef(plane, f);
+          }
+
+          static void w_glGetDoublev(GLenum pname, D *out)
+          {
+              GLfloat f[16];
+              memset(f, 0, sizeof(f));
+              glGetFloatv(pname, f);
+              int n = 1;
+              if (pname == GL_MODELVIEW_MATRIX || pname == GL_PROJECTION_MATRIX || pname == GL_TEXTURE_MATRIX)
+                  n = 16;
+              else if (pname == GL_CURRENT_COLOR || pname == GL_COLOR_CLEAR_VALUE || pname == GL_FOG_COLOR ||
+                       pname == GL_VIEWPORT || pname == GL_SCISSOR_BOX)
+                  n = 4;
+              else if (pname == GL_DEPTH_RANGE || pname == GL_ALIASED_POINT_SIZE_RANGE || pname == GL_ALIASED_LINE_WIDTH_RANGE)
+                  n = 2;
+              for (int i = 0; i < n; i++)
+                  out[i] = f[i];
+          }
+
+          static void w_glFogi(GLenum p, GLint v) { glFogf(p, (GLfloat)v); }
+          static void w_glFogiv(GLenum p, const GLint *v)
+          {
+              if (p == GL_FOG_COLOR) {
+                  GLfloat c[4];
+                  for (int i = 0; i < 4; i++)
+                      c[i] = (GLfloat)v[i] / 2147483647.0f;   /* GL integer color mapping */
+                  glFogfv(p, c);
+              } else {
+                  glFogf(p, (GLfloat)v[0]);
+              }
+          }
+          static void w_glLightModeli(GLenum p, GLint v) { glLightModelf(p, (GLfloat)v); }
+          static void w_glLighti(GLenum l, GLenum p, GLint v) { glLightf(l, p, (GLfloat)v); }
+
+          static void w_glColorMaterial(GLenum a, GLenum b) { (void)a; (void)b; }   /* ES 1.1: always ambient+diffuse */
+          static void w_glPolygonMode(GLenum a, GLenum b) { (void)a; (void)b; }
+          static void w_glDrawBuffer(GLenum m) { (void)m; }
+          static void w_glReadBuffer(GLenum m) { (void)m; }
+
+          /* ---- textures ---------------------------------------------------------------------- */
+
+          static GLint wrap_param(GLenum pname, GLint v)
+          {
+              if ((pname == GL_TEXTURE_WRAP_S || pname == GL_TEXTURE_WRAP_T) && v == D_GL_CLAMP)
+                  return GL_CLAMP_TO_EDGE;
+              return v;
+          }
+
+          static void w_glTexParameteri(GLenum t, GLenum p, GLint v) { glTexParameteri(t, p, wrap_param(p, v)); }
+          static void w_glTexParameterf(GLenum t, GLenum p, GLfloat v) { glTexParameterf(t, p, (GLfloat)wrap_param(p, (GLint)v)); }
+          static void w_glTexParameteriv(GLenum t, GLenum p, const GLint *v)
+          {
+              GLint x = wrap_param(p, v[0]);
+              if (x != v[0])
+                  glTexParameteri(t, p, x);
+              else
+                  glTexParameteriv(t, p, v);
+          }
+          static void w_glTexParameterfv(GLenum t, GLenum p, const GLfloat *v)
+          {
+              GLint x = wrap_param(p, (GLint)v[0]);
+              if (x != (GLint)v[0])
+                  glTexParameteri(t, p, x);
+              else
+                  glTexParameterfv(t, p, v);
+          }
+
+          /* ES 1.1: internalformat must be one of the five base formats and equal to format. */
+          static GLenum es_base_format(GLint ifmt, GLenum fmt)
+          {
+              switch ((uint32_t)ifmt) {
+              case 1: return GL_LUMINANCE;
+              case 2: return GL_LUMINANCE_ALPHA;
+              case 3: return GL_RGB;
+              case 4: return GL_RGBA;
+              case GL_ALPHA: case 0x803C: /* ALPHA8 */ return GL_ALPHA;
+              case GL_LUMINANCE: case 0x8040: /* LUMINANCE8 */ return GL_LUMINANCE;
+              case GL_LUMINANCE_ALPHA: case 0x8045: /* LUMINANCE8_ALPHA8 */ return GL_LUMINANCE_ALPHA;
+              case GL_RGB: case D_GL_RGB8: case 0x8050: /* RGB5 */ case 0x804F: /* RGB4 */ return GL_RGB;
+              case GL_RGBA: case D_GL_RGBA8: case 0x8056: /* RGBA4 */ case 0x8057: /* RGB5_A1 */ return GL_RGBA;
+              default: break;
+              }
+              switch (fmt) {
+              case GL_ALPHA: case GL_LUMINANCE: case GL_LUMINANCE_ALPHA: case GL_RGB: case GL_RGBA: return fmt;
+              case D_GL_BGR: return GL_RGB;
+              case D_GL_BGRA: return GL_RGBA;
+              default: return GL_RGBA;
+              }
+          }
+
+          /* BGR(A) -> RGB(A) on the CPU (ES 1.1 has no BGR; BGRA is only an Apple extension). */
+          static void *swizzle_bgr(const uint8_t *src, size_t w, size_t h, int has_alpha)
+          {
+              size_t bpp = has_alpha ? 4 : 3;
+              uint8_t *out = (uint8_t *)malloc(w * h * bpp);
+              if (!out)
+                  return NULL;
+              for (size_t i = 0; i < w * h; i++) {
+                  out[i * bpp + 0] = src[i * bpp + 2];
+                  out[i * bpp + 1] = src[i * bpp + 1];
+                  out[i * bpp + 2] = src[i * bpp + 0];
+                  if (has_alpha)
+                      out[i * bpp + 3] = src[i * bpp + 3];
+              }
+              return out;
+          }
+
+          static void w_glTexImage2D(GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h, GLint border, GLenum fmt,
+                                     GLenum type, const void *data)
+          {
+              void *tmp = NULL;
+              GLenum base = es_base_format(ifmt, fmt);
+              GLenum efmt = fmt;
+              if (data && type == GL_UNSIGNED_BYTE && (fmt == D_GL_BGR || fmt == D_GL_BGRA)) {
+                  tmp = swizzle_bgr((const uint8_t *)data, (size_t)w, (size_t)h, fmt == D_GL_BGRA);
+                  if (tmp) {
+                      data = tmp;
+                      efmt = fmt == D_GL_BGRA ? GL_RGBA : GL_RGB;
+                  }
+              } else if (fmt == D_GL_BGR) {
+                  efmt = GL_RGB;
+              } else if (fmt == D_GL_BGRA) {
+                  efmt = GL_RGBA;
+              }
+              if (efmt != base)
+                  base = efmt;   /* format wins: ES requires them equal */
+              glTexImage2D(target, level, (GLint)base, w, h, 0, efmt, type, data);
+              free(tmp);
+          }
+
+          static void w_glTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h, GLenum fmt,
+                                        GLenum type, const void *data)
+          {
+              void *tmp = NULL;
+              GLenum efmt = fmt;
+              if (data && type == GL_UNSIGNED_BYTE && (fmt == D_GL_BGR || fmt == D_GL_BGRA)) {
+                  tmp = swizzle_bgr((const uint8_t *)data, (size_t)w, (size_t)h, fmt == D_GL_BGRA);
+                  if (tmp) {
+                      data = tmp;
+                      efmt = fmt == D_GL_BGRA ? GL_RGBA : GL_RGB;
+                  }
+              }
+              glTexSubImage2D(target, level, x, y, w, h, efmt, type, data);
+              free(tmp);
+          }
+
+          static void w_glCopyTexImage2D(GLenum t, GLint l, GLenum ifmt, GLint x, GLint y, GLsizei w, GLsizei h, GLint b)
+          {
+              glCopyTexImage2D(t, l, es_base_format((GLint)ifmt, GL_RGBA), x, y, w, h, 0);
+              (void)b;
+          }
+
+          /* ---- draws --------------------------------------------------------------------------- */
+
+          static uint16_t *quad_idx;
+          static GLsizei quad_cap;
+
+          /* GL_QUADS -> triangle list indices for `nverts` vertices starting at `first`. */
+          static GLsizei make_quad_indices(GLint first, GLsizei nverts)
+          {
+              GLsizei quads = nverts / 4;
+              GLsizei n = quads * 6;
+              if (n > quad_cap) {
+                  free(quad_idx);
+                  quad_idx = (uint16_t *)malloc((size_t)n * sizeof(uint16_t));
+                  quad_cap = quad_idx ? n : 0;
+                  if (!quad_idx)
+                      return 0;
+              }
+              for (GLsizei q = 0; q < quads; q++) {
+                  uint16_t b = (uint16_t)(first + q * 4);
+                  uint16_t *o = quad_idx + q * 6;
+                  o[0] = b; o[1] = (uint16_t)(b + 1); o[2] = (uint16_t)(b + 2);
+                  o[3] = b; o[4] = (uint16_t)(b + 2); o[5] = (uint16_t)(b + 3);
+              }
+              return n;
+          }
+
+          static GLenum es_mode(GLenum mode)
+          {
+              if (mode == D_GL_QUAD_STRIP)
+                  return GL_TRIANGLE_STRIP;
+              if (mode == D_GL_POLYGON)
+                  return GL_TRIANGLE_FAN;
+              return mode;
+          }
+
+          static void w_glDrawArrays(GLenum mode, GLint first, GLsizei count)
+          {
+              if (mode == D_GL_QUADS) {
+                  if (first + count > 65536)
+                      return;
+                  GLsizei n = make_quad_indices(first, count);
+                  if (n)
+                      glDrawElements(GL_TRIANGLES, n, GL_UNSIGNED_SHORT, quad_idx);
+                  return;
+              }
+              glDrawArrays(es_mode(mode), first, count);
+          }
+
+          static void w_glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *idx)
+          {
+              if (type == D_GL_UNSIGNED_INT) {
+                  static uint16_t *t16;
+                  static GLsizei cap;
+                  if (count > cap) {
+                      free(t16);
+                      t16 = (uint16_t *)malloc((size_t)count * sizeof(uint16_t));
+                      cap = t16 ? count : 0;
+                      if (!t16)
+                          return;
+                  }
+                  const uint32_t *s = (const uint32_t *)idx;
+                  for (GLsizei i = 0; i < count; i++) {
+                      if (s[i] > 0xFFFFu)
+                          return;   /* cannot be drawn from client memory in ES 1.1 */
+                      t16[i] = (uint16_t)s[i];
+                  }
+                  glDrawElements(es_mode(mode), count, GL_UNSIGNED_SHORT, t16);
+                  return;
+              }
+              glDrawElements(es_mode(mode), count, type, idx);
+              dbg_err("glDrawElements");
+          }
+
+          /* ---- immediate mode ---------------------------------------------------------------------- */
+
+          typedef struct ImVert {
+              GLfloat x, y, z;
+              GLfloat u, v;
+              GLubyte r, g, b, a;
+          } ImVert;
+
+          #define IM_MAX 8192
+          static ImVert im_v[IM_MAX];
+          static unsigned im_n;
+          static int im_active;
+          static GLenum im_mode;
+          static GLfloat im_u, im_v_, im_nx, im_ny, im_nz = 1.0f;
+          static GLubyte im_col[4] = { 255, 255, 255, 255 };
+          static GLfloat im_fcol[4] = { 1, 1, 1, 1 };
+
+          static GLubyte f2b(GLfloat f)
+          {
+              if (f <= 0.0f) return 0;
+              if (f >= 1.0f) return 255;
+              return (GLubyte)(f * 255.0f + 0.5f);
+          }
+
+          static void set_color_f(GLfloat r, GLfloat g, GLfloat b, GLfloat a)
+          {
+              im_fcol[0] = r; im_fcol[1] = g; im_fcol[2] = b; im_fcol[3] = a;
+              im_col[0] = f2b(r); im_col[1] = f2b(g); im_col[2] = f2b(b); im_col[3] = f2b(a);
+              glColor4f(r, g, b, a);
+          }
+
+          static void w_glColor4f(GLfloat r, GLfloat g, GLfloat b, GLfloat a) { set_color_f(r, g, b, a); }
+          static void w_glColor3f(GLfloat r, GLfloat g, GLfloat b) { set_color_f(r, g, b, 1.0f); }
+          static void w_glColor3fv(const GLfloat *v) { set_color_f(v[0], v[1], v[2], 1.0f); }
+          static void w_glColor4fv(const GLfloat *v) { set_color_f(v[0], v[1], v[2], v[3]); }
+          static void w_glColor4ub(GLubyte r, GLubyte g, GLubyte b, GLubyte a)
+          {
+              im_col[0] = r; im_col[1] = g; im_col[2] = b; im_col[3] = a;
+              im_fcol[0] = r / 255.0f; im_fcol[1] = g / 255.0f; im_fcol[2] = b / 255.0f; im_fcol[3] = a / 255.0f;
+              glColor4ub(r, g, b, a);
+          }
+          static void w_glColor3ub(GLubyte r, GLubyte g, GLubyte b) { w_glColor4ub(r, g, b, 255); }
+          static void w_glColor4ubv(const GLubyte *v) { w_glColor4ub(v[0], v[1], v[2], v[3]); }
+          static void w_glColor3ubv(const GLubyte *v) { w_glColor4ub(v[0], v[1], v[2], 255); }
+
+          static void w_glNormal3f(GLfloat x, GLfloat y, GLfloat z) { im_nx = x; im_ny = y; im_nz = z; glNormal3f(x, y, z); }
+          static void w_glNormal3fv(const GLfloat *v) { w_glNormal3f(v[0], v[1], v[2]); }
+
+          static void w_glTexCoord2f(GLfloat s, GLfloat t) { im_u = s; im_v_ = t; }
+          static void w_glTexCoord2fv(const GLfloat *v) { im_u = v[0]; im_v_ = v[1]; }
+
+          static void im_vertex(GLfloat x, GLfloat y, GLfloat z)
+          {
+              if (!im_active || im_n >= IM_MAX)
+                  return;
+              ImVert *p = &im_v[im_n++];
+              p->x = x; p->y = y; p->z = z;
+              p->u = im_u; p->v = im_v_;
+              p->r = im_col[0]; p->g = im_col[1]; p->b = im_col[2]; p->a = im_col[3];
+          }
+
+          static void w_glVertex2f(GLfloat x, GLfloat y) { im_vertex(x, y, 0.0f); }
+          static void w_glVertex2fv(const GLfloat *v) { im_vertex(v[0], v[1], 0.0f); }
+          static void w_glVertex3f(GLfloat x, GLfloat y, GLfloat z) { im_vertex(x, y, z); }
+          static void w_glVertex3fv(const GLfloat *v) { im_vertex(v[0], v[1], v[2]); }
+          static void w_glVertex2i(GLint x, GLint y) { im_vertex((GLfloat)x, (GLfloat)y, 0.0f); }
+
+          static void w_glBegin(GLenum mode)
+          {
+              im_active = 1;
+              im_mode = mode;
+              im_n = 0;
+          }
+
+          /* Client-array state that glEnd() borrows and gives back. */
+          typedef struct ArrState {
+              GLboolean en;
+              GLint size, type, stride;
+              GLvoid *ptr;
+          } ArrState;
+
+          static void save_arr(ArrState *a, GLenum cap, GLenum psize, GLenum ptype, GLenum pstride, GLenum pptr)
+          {
+              a->en = glIsEnabled(cap);
+              a->size = 0; a->type = GL_FLOAT; a->stride = 0; a->ptr = NULL;
+              if (psize) glGetIntegerv(psize, &a->size);
+              glGetIntegerv(ptype, &a->type);
+              glGetIntegerv(pstride, &a->stride);
+              glGetPointerv(pptr, &a->ptr);
+          }
+
+          static void w_glEnd(void)
+          {
+              if (!im_active)
+                  return;
+              im_active = 0;
+              if (im_n == 0)
+                  return;
+
+              GLint buf = 0, active_tex = GL_TEXTURE0, client_tex = GL_TEXTURE0;
+              glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &buf);
+              glGetIntegerv(GL_ACTIVE_TEXTURE, &active_tex);
+              glGetIntegerv(GL_CLIENT_ACTIVE_TEXTURE, &client_tex);
+              ArrState sv, sc, sn, st0;
+              GLboolean cullTc1 = GL_FALSE;
+              (void)cullTc1;
+              glClientActiveTexture(GL_TEXTURE0);
+              save_arr(&sv, GL_VERTEX_ARRAY, GL_VERTEX_ARRAY_SIZE, GL_VERTEX_ARRAY_TYPE, GL_VERTEX_ARRAY_STRIDE, GL_VERTEX_ARRAY_POINTER);
+              save_arr(&sc, GL_COLOR_ARRAY, GL_COLOR_ARRAY_SIZE, GL_COLOR_ARRAY_TYPE, GL_COLOR_ARRAY_STRIDE, GL_COLOR_ARRAY_POINTER);
+              save_arr(&sn, GL_NORMAL_ARRAY, 0, GL_NORMAL_ARRAY_TYPE, GL_NORMAL_ARRAY_STRIDE, GL_NORMAL_ARRAY_POINTER);
+              save_arr(&st0, GL_TEXTURE_COORD_ARRAY, GL_TEXTURE_COORD_ARRAY_SIZE, GL_TEXTURE_COORD_ARRAY_TYPE,
+                       GL_TEXTURE_COORD_ARRAY_STRIDE, GL_TEXTURE_COORD_ARRAY_POINTER);
+
+              GLint maxu = 2;
+              GLboolean uen[4] = { 0, 0, 0, 0 };
+              glGetIntegerv(GL_MAX_TEXTURE_UNITS, &maxu);
+              if (maxu > 4) maxu = 4;
+              for (int u = 1; u < maxu; u++) {
+                  glClientActiveTexture(GL_TEXTURE0 + u);
+                  uen[u] = glIsEnabled(GL_TEXTURE_COORD_ARRAY);
+                  glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+              }
+              glClientActiveTexture(GL_TEXTURE0);
+              glBindBuffer(GL_ARRAY_BUFFER, 0);
+              glEnableClientState(GL_VERTEX_ARRAY);
+              glEnableClientState(GL_COLOR_ARRAY);
+              glDisableClientState(GL_NORMAL_ARRAY);
+              glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+              glVertexPointer(3, GL_FLOAT, (GLsizei)sizeof(ImVert), &im_v[0].x);
+              glTexCoordPointer(2, GL_FLOAT, (GLsizei)sizeof(ImVert), &im_v[0].u);
+              glColorPointer(4, GL_UNSIGNED_BYTE, (GLsizei)sizeof(ImVert), &im_v[0].r);
+
+              if (im_mode == D_GL_QUADS) {
+                  GLsizei n = make_quad_indices(0, (GLsizei)im_n);
+                  if (n)
+                      glDrawElements(GL_TRIANGLES, n, GL_UNSIGNED_SHORT, quad_idx);
+              } else {
+                  glDrawArrays(es_mode(im_mode), 0, (GLsizei)im_n);
+              }
+
+              if (dbg()) {
+                  static int logged;
+                  if (logged < 40) {
+                      logged++;
+                      GLint depth_func = 0, tex = 0, bl = 0, dt = 0, vp[4] = { 0 };
+                      GLfloat dr[2] = { 0, 0 };
+                      glGetIntegerv(0x0B74, &depth_func);
+                      glGetFloatv(GL_DEPTH_RANGE, dr);
+                      glGetIntegerv(GL_VIEWPORT, vp);
+                      tex = glIsEnabled(GL_TEXTURE_2D);
+                      bl = glIsEnabled(GL_BLEND);
+                      dt = glIsEnabled(GL_DEPTH_TEST);
+                      rt_log("glBegin/End mode=%u verts=%u tex2d=%d blend=%d depthtest=%d depthfunc=0x%x range=%.2f..%.2f vp=%d,%d,%d,%d "
+                             "v0=(%.1f %.1f %.1f) uv0=(%.2f %.2f)",
+                             im_mode, im_n, tex, bl, dt, depth_func, dr[0], dr[1], vp[0], vp[1], vp[2], vp[3],
+                             im_v[0].x, im_v[0].y, im_v[0].z, im_v[0].u, im_v[0].v);
+                  }
+              }
+              dbg_err("glBegin/glEnd draw");
+              for (int u = 1; u < maxu; u++) {
+                  glClientActiveTexture(GL_TEXTURE0 + u);
+                  if (uen[u]) glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+              }
+              /* give the arrays back */
+              glClientActiveTexture(GL_TEXTURE0);
+              if (sv.en) glEnableClientState(GL_VERTEX_ARRAY); else glDisableClientState(GL_VERTEX_ARRAY);
+              if (sc.en) glEnableClientState(GL_COLOR_ARRAY); else glDisableClientState(GL_COLOR_ARRAY);
+              if (sn.en) glEnableClientState(GL_NORMAL_ARRAY); else glDisableClientState(GL_NORMAL_ARRAY);
+              if (st0.en) glEnableClientState(GL_TEXTURE_COORD_ARRAY); else glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+              if (sv.ptr) glVertexPointer(sv.size, (GLenum)sv.type, sv.stride, sv.ptr);
+              if (sc.ptr) glColorPointer(sc.size, (GLenum)sc.type, sc.stride, sc.ptr);
+              if (sn.ptr) glNormalPointer((GLenum)sn.type, sn.stride, sn.ptr);
+              if (st0.ptr) glTexCoordPointer(st0.size, (GLenum)st0.type, st0.stride, st0.ptr);
+              glClientActiveTexture((GLenum)client_tex);
+              glActiveTexture((GLenum)active_tex);
+              glBindBuffer(GL_ARRAY_BUFFER, (GLuint)buf);
+              glColor4f(im_fcol[0], im_fcol[1], im_fcol[2], im_fcol[3]);
+          }
+
+          /* ---- ARB multitexture variants not in ES 1.1 ------------------------------------------------ */
+
+          static void w_glMultiTexCoord2f(GLenum unit, GLfloat s, GLfloat t) { glMultiTexCoord4f(unit, s, t, 0.0f, 1.0f); }
+          static void w_glMultiTexCoord2fv(GLenum unit, const GLfloat *v) { glMultiTexCoord4f(unit, v[0], v[1], 0.0f, 1.0f); }
+
+          /* ---- table ---------------------------------------------------------------------------------- */
+
+          typedef struct Proc {
+              const char *name;
+              void *fn;
+          } Proc;
+
+          #define E(n) { #n, (void *)n }
+          #define W(n) { #n, (void *)w_##n }
+
+          static const Proc procs[] = {
+              /* ES 1.1 as is (same prototype as the desktop function) */
+              E(glActiveTexture), E(glAlphaFunc), E(glBindTexture), E(glBlendFunc), E(glClear), E(glClearColor),
+              E(glClearStencil), E(glColorMask), E(glCullFace), E(glDeleteTextures), E(glDepthFunc), E(glDepthMask),
+              E(glDisable), E(glDisableClientState), E(glEnable), E(glEnableClientState), E(glFinish), E(glFlush),
+              E(glFogf), E(glFogfv), E(glFrontFace), E(glGenTextures), E(glGetBooleanv), E(glGetError), E(glGetFloatv),
+              E(glGetIntegerv), E(glGetLightfv), E(glGetMaterialfv), E(glGetTexEnvfv), E(glGetTexEnviv),
+              E(glGetTexParameterfv), E(glGetTexParameteriv), E(glHint), E(glIsEnabled), E(glIsTexture), E(glLightModelf),
+              E(glLightModelfv), E(glLightf), E(glLightfv), E(glLineWidth), E(glLoadIdentity), E(glLoadMatrixf),
+              E(glLogicOp), E(glMaterialf), E(glMaterialfv), E(glMatrixMode), E(glMultMatrixf), E(glPixelStorei),
+              E(glPointSize), E(glPolygonOffset), E(glPopMatrix), E(glPushMatrix), E(glRotatef), E(glScalef),
+              E(glShadeModel), E(glStencilFunc), E(glStencilMask), E(glStencilOp), E(glTexEnvf), E(glTexEnvfv),
+              E(glTexEnvi), E(glTexEnviv), E(glTranslatef), E(glCopyTexSubImage2D),
+              /* ARB / EXT names: opengl32.c retries the name without the ARB/EXT suffix */
+              E(glBindBuffer), E(glBufferData), E(glBufferSubData), E(glDeleteBuffers), E(glGenBuffers), E(glIsBuffer),
+              /* wrapped */
+              W(glClearDepth), W(glDepthRange), W(glOrtho), W(glFrustum), W(glRotated), W(glScaled), W(glTranslated),
+              W(glLoadMatrixd), W(glMultMatrixd), W(glClipPlane), W(glGetDoublev), W(glFogi), W(glFogiv),
+              W(glLightModeli), W(glLighti), W(glColorMaterial), W(glPolygonMode), W(glDrawBuffer), W(glReadBuffer),
+              W(glTexParameteri), W(glTexParameterf), W(glTexParameteriv), W(glTexParameterfv), W(glTexImage2D),
+              W(glTexSubImage2D), W(glCopyTexImage2D), W(glDrawArrays), W(glDrawElements),
+              W(glColor4f), W(glColor3f), W(glColor3fv), W(glColor4fv), W(glColor4ub), W(glColor3ub), W(glColor4ubv),
+              W(glColor3ubv), W(glNormal3f), W(glNormal3fv), W(glTexCoord2f), W(glTexCoord2fv),
+              W(glVertex2f), W(glVertex2fv), W(glVertex3f), W(glVertex3fv), W(glVertex2i), W(glBegin), W(glEnd),
+              W(glMultiTexCoord2f), W(glMultiTexCoord2fv),
+          };
+
+          void *cod_gles1_proc(const char *name)
+          {
+              for (unsigned i = 0; i < sizeof(procs) / sizeof(procs[0]); i++)
+                  if (strcmp(procs[i].name, name) == 0)
+                      return procs[i].fn;
+              return NULL;
+          }
+          EOF_COD_7
+          cat > ios-legacy/src/ci_path.c <<'EOF_COD_8'
+          /* ci_path.c - case-insensitive file lookup (the game asks for "codsp.exe", the files may be "CoDSP.exe"). */
+          #include <dirent.h>
+          #include <string.h>
+          #include <strings.h>
+          #include <sys/stat.h>
+
+          /* Rewrites `path` in place so every component matches an existing directory entry, ignoring case.
+           * Components that do not exist at all are left untouched (so new files can still be created). */
+          void cod_ci_fix(char *path)
+          {
+              struct stat st;
+              if (!path || !*path || stat(path, &st) == 0)
+                  return;
+              char out[1100];
+              size_t on = 0;
+              const char *p = path;
+              if (*p == '/') {
+                  out[on++] = '/';
+                  p++;
+              }
+              while (*p) {
+                  const char *e = strchr(p, '/');
+                  size_t cl = e ? (size_t)(e - p) : strlen(p);
+                  if (cl == 0) {
+                      p = e + 1;
+                      continue;
+                  }
+                  if (on + cl + 2 >= sizeof(out))
+                      return;
+                  char comp[300];
+                  if (cl >= sizeof(comp))
+                      return;
+                  memcpy(comp, p, cl);
+                  comp[cl] = 0;
+                  out[on] = 0;
+                  char cand[1100];
+                  memcpy(cand, out, on);
+                  memcpy(cand + on, comp, cl + 1);
+                  if (stat(cand, &st) != 0) {
+                      DIR *d = opendir(on ? out : ".");
+                      if (d) {
+                          struct dirent *de;
+                          while ((de = readdir(d)) != NULL) {
+                              if (strcasecmp(de->d_name, comp) == 0) {
+                                  size_t nl = strlen(de->d_name);
+                                  if (nl < sizeof(comp)) {
+                                      memcpy(comp, de->d_name, nl + 1);
+                                      cl = nl;
+                                  }
+                                  break;
+                              }
+                          }
+                          closedir(d);
+                      }
+                  }
+                  memcpy(out + on, comp, cl);
+                  on += cl;
+                  if (e) {
+                      out[on++] = '/';
+                      p = e + 1;
+                  } else {
+                      p += strlen(p);
+                  }
+              }
+              out[on] = 0;
+              strcpy(path, out);
+          }
+          EOF_COD_8
+          cat > ios-legacy/resources/Info.plist <<'EOF_COD_9'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>CFBundleDevelopmentRegion</key><string>en</string>
+          	<key>CFBundleExecutable</key><string>CallOfDuty</string>
+          	<key>CFBundleIdentifier</key><string>com.codport.cod.armv7</string>
+          	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+          	<key>CFBundleName</key><string>CoD</string>
+          	<key>CFBundleDisplayName</key><string>Call of Duty</string>
+          	<key>CFBundlePackageType</key><string>APPL</string>
+          	<key>CFBundleShortVersionString</key><string>0.1.0</string>
+          	<key>CFBundleVersion</key><string>1</string>
+          	<key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+          	<key>MinimumOSVersion</key><string>6.0</string>
+          	<key>LSRequiresIPhoneOS</key><true/>
+          	<key>UIRequiredDeviceCapabilities</key><array><string>armv7</string><string>opengles-1</string></array>
+          	<key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+          	<key>CFBundleIconFiles</key><array><string>Icon-60@2x.png</string><string>Icon-76.png</string><string>Icon-76@2x.png</string></array>
+          	<key>UIPrerenderedIcon</key><true/>
+          	<key>UISupportedInterfaceOrientations</key>
+          	<array><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
+          	<key>UISupportedInterfaceOrientations~ipad</key>
+          	<array><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
+          	<key>UIStatusBarHidden</key><true/>
+          	<key>UIViewControllerBasedStatusBarAppearance</key><false/>
+          	<key>UIRequiresFullScreen</key><true/>
+          	<key>UIFileSharingEnabled</key><true/>
+          </dict>
+          </plist>
+          EOF_COD_9
+          cat > ios-legacy/resources/entitlements.plist <<'EOF_COD_10'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>get-task-allow</key>
+          	<true/>
+          </dict>
+          </plist>
+          EOF_COD_10
+          cat > ios-legacy/scripts/fetch_sdl.sh <<'EOF_COD_11'
+          #!/usr/bin/env bash
+          # Fetch SDL 2.32.10 into ios-legacy/third_party/SDL and apply the iOS 7 / SDK 9.3 patch.
+          # Usage: fetch_sdl.sh [path/to/SDL2-2.32.10.tar.gz]   (downloads if no tarball is given)
+          set -euo pipefail
+          R="$(cd "$(dirname "$0")/.." && pwd)"
+          VER=2.32.10
+          DEST="$R/third_party/SDL"
+          TAR="${1:-$R/third_party/SDL2-$VER.tar.gz}"
+          mkdir -p "$R/third_party"
+          if [ ! -f "$TAR" ]; then
+            curl -fL "https://github.com/libsdl-org/SDL/releases/download/release-$VER/SDL2-$VER.tar.gz" -o "$TAR"
+          fi
+          rm -rf "$DEST" "$R/third_party/SDL2-$VER"
+          tar -xzf "$TAR" -C "$R/third_party"
+          mv "$R/third_party/SDL2-$VER" "$DEST"
+          patch -d "$DEST" -p1 < "$R/patches/sdl2-ios7.patch"
+          echo "SDL $VER ready (iOS 7 patch applied) at $DEST"
+          EOF_COD_11
+          cat > ios-legacy/scripts/package_ios.sh <<'EOF_COD_12'
+          #!/usr/bin/env bash
+          # Usage: package_ios.sh <build-dir> [out-dir]
+          # -> <out>/CallOfDuty.ipa (ldid fake-signed; for jailbroken / sideloaded iOS 6+ armv7 devices). No game data inside:
+          #    copy your Call of Duty folder (CoDSP.exe, the DLLs, main/*.pk3 ...) to  <app Documents>/cod1/pc  (iTunes file
+          #    sharing) or, on a jailbroken device, to /var/mobile/Documents/cod1/pc
+          set -euo pipefail
+          B="${1:?build dir}"; shift
+          OUT="$B/out"
+          if [ $# -gt 0 ]; then OUT="$1"; shift; fi
+          R="$(cd "$(dirname "$0")/.." && pwd)"
+          BIN="$B/CallOfDuty"; [ -f "$BIN" ] || { echo "no $BIN"; exit 1; }
+          rm -rf "$OUT/Payload"; APP="$OUT/Payload/CallOfDuty.app"; mkdir -p "$APP"
+          cp "$BIN" "$APP/CallOfDuty"
+          cp "$R/resources/Info.plist" "$APP/"
+          find "$R/resources" -maxdepth 1 -name '*.png' -exec cp {} "$APP/" \;
+          LDID="${LDID:-$(command -v ldid || ls ${THEOS:-/nonexistent}/toolchain/linux/iphone/bin/ldid 2>/dev/null || true)}"
+          if [ -n "$LDID" ]; then "$LDID" -S"$R/resources/entitlements.plist" "$APP/CallOfDuty"; else echo "warning: ldid not found, binary unsigned"; fi
+          (cd "$OUT" && rm -f CallOfDuty.ipa && zip -qr CallOfDuty.ipa Payload)
+          echo "built $OUT/CallOfDuty.ipa"
+          EOF_COD_12
+          cat > ios-legacy/scripts/gen_resources.py <<'EOF_COD_13'
+          #!/usr/bin/env python3
+          """Generate placeholder icons and black launch images (pure stdlib). Run once; PNGs are committed."""
+          import struct, zlib, sys, os
+          def png(path, w, h, px):
+              raw = b"".join(b"\x00" + b"".join(bytes(px(x, y)) for x in range(w)) for y in range(h))
+              def ch(t, d): return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+              open(path, "wb").write(b"\x89PNG\r\n\x1a\n" + ch(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + ch(b"IDAT", zlib.compress(raw, 9)) + ch(b"IEND", b""))
+          def icon(s):
+              def px(x, y):
+                  b = max(1, s // 16)
+                  if x < b or y < b or x >= s - b or y >= s - b: return (200, 160, 40)
+                  if s * 3 // 8 < y < s * 5 // 8 and s // 6 < x < s * 5 // 6: return (200, 160, 40)   # gold bar
+                  return (30 + 60 * y // s, 12, 12)
+              return px
+          out = sys.argv[1]
+          for n, s in (("Icon-60@2x.png", 120), ("Icon-76.png", 76), ("Icon-76@2x.png", 152)):
+              png(os.path.join(out, n), s, s, icon(s))
+          black = lambda x, y: (0, 0, 0)
+          for n, w, h in (("Default@2x.png", 640, 960), ("Default-568h@2x.png", 640, 1136),
+                          ("Default-Landscape~ipad.png", 1024, 748), ("Default-Landscape@2x~ipad.png", 2048, 1496)):
+              png(os.path.join(out, n), w, h, black)
+          EOF_COD_13
+          cat > ios-legacy/scripts/patch_cod.py <<'EOF_COD_14'
+          #!/usr/bin/env python3
+          """Adapts the cod-vita sources to iOS 6+ / armv7 (OpenGL ES 1.1, no __thread, no clock_gettime, big-stack entry).
+
+          Run from the repository root:  python3 -I ios-legacy/scripts/patch_cod.py [repo-root]
+          Every edit asserts that its anchor exists exactly where expected, so a changed upstream file fails loudly instead
+          of silently building something else. Re-running on an already patched tree is a no-op.
+          """
+          import os
+          import re
+          import sys
+
+          root = sys.argv[1] if len(sys.argv) > 1 else "."
+          MARK = "COD_IOS_LEGACY"
+
+
+          def path(p):
+              return os.path.join(root, p)
+
+
+          def load(p):
+              with open(path(p), encoding="utf-8") as f:
+                  return f.read()
+
+
+          def save(p, t):
+              with open(path(p), "w", encoding="utf-8", newline="") as f:
+                  f.write(t)
+
+
+          def sub1(text, old, new, what):
+              n = text.count(old)
+              if n != 1:
+                  sys.exit("patch_cod: %s: expected exactly one match, found %d\n  anchor: %r" % (what, n, old[:90]))
+              return text.replace(old, new)
+
+
+          def drop_line(text, line, what):
+              return sub1(text, line + "\n", "", what)
+
+
+          def patched(text):
+              return MARK in text
+
+
+          VITA_IF = "#if defined(__vita__)"
+          VITA_OR_IOS = "#if defined(__vita__) || defined(COD_IOS_LEGACY)"
+
+          # ---------------------------------------------------------------- thread-local variables
+          t = load("runtime/include/runtime.h")
+          if not patched(t):
+              t = drop_line(t, "extern __thread uint32_t g_current_thunk;   /* address of the thunk being executed */",
+                            "runtime.h g_current_thunk")
+              t = "/* " + MARK + ": g_current_thunk / rt_eh_top / current_thread_id come from ios_compat.h */\n" + t
+              save("runtime/include/runtime.h", t)
+
+          t = load("runtime/include/recomp.h")
+          if not patched(t):
+              t = drop_line(t, "extern __thread RtEhFrame *rt_eh_top;", "recomp.h rt_eh_top")
+              t = "/* " + MARK + " */\n" + t
+              save("runtime/include/recomp.h", t)
+
+          t = load("runtime/src/cpu.c")
+          if not patched(t):
+              t = drop_line(t, "__thread uint32_t g_current_thunk;", "cpu.c g_current_thunk")
+              t = "/* " + MARK + " */\n" + t
+              save("runtime/src/cpu.c", t)
+
+          t = load("runtime/src/eh.c")
+          if not patched(t):
+              t = drop_line(t, "__thread RtEhFrame *rt_eh_top;", "eh.c rt_eh_top")
+              t = "/* " + MARK + " */\n" + t
+              save("runtime/src/eh.c", t)
+
+          t = load("shim/src/threads.c")
+          if not patched(t):
+              t = drop_line(t, "static __thread uint32_t current_thread_id = 0x100u;   /* the main thread's */",
+                            "threads.c current_thread_id")
+              t = "/* " + MARK + " */\n" + t
+              save("shim/src/threads.c", t)
+
+          # ---------------------------------------------------------------- guest memory: lazily committed mmap, 192 MiB
+          t = load("runtime/src/memory.c")
+          if not patched(t):
+              old = """#else
+              g_guest_mem_size = 0x40000000u;   /* 1 GiB, committed lazily by the OS */"""
+              new = """#elif defined(COD_IOS_LEGACY)
+              /* armv7 iOS: a flat, lazily committed (zero filled) block. COD_GUEST_MB lowers it for 512 MB devices. */
+              {
+                  const char *e = getenv("COD_GUEST_MB");
+                  unsigned mb = e ? (unsigned)atoi(e) : 192u;
+                  if (mb < 96u)
+                      mb = 96u;
+                  if (mb > 480u)
+                      mb = 480u;
+                  g_guest_mem_size = mb << 20;
+                  void *p = mmap(NULL, g_guest_mem_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                  if (p == MAP_FAILED) {
+                      perror("mmap guest space");
+                      exit(1);
+                  }
+                  g_mem = p;
+              }
+          #else
+              g_guest_mem_size = 0x40000000u;   /* 1 GiB, committed lazily by the OS */"""
+              t = sub1(t, old, new, "memory.c mem_init")
+              t = "/* " + MARK + " */\n" + t
+              save("runtime/src/memory.c", t)
+
+          # ---------------------------------------------------------------- main.c: Vita-style files + renamed entry point
+          t = load("runtime/src/main.c")
+          if not patched(t):
+              # load_env_file, its call and the default directory / log file are the "no environment" variants
+              t = sub1(t, "#if defined(__vita__)\n/* No environment on the Vita", VITA_OR_IOS + "\n/* No environment on the Vita",
+                       "main.c env file")
+              t = sub1(t, "#if defined(__vita__)\n    load_env_file();", VITA_OR_IOS + "\n    load_env_file();", "main.c env call")
+              t = sub1(t, "#if defined(__vita__)\n    if (!dir)\n        dir = \"ux0:data/cod1/pc\";",
+                       VITA_OR_IOS + "\n    if (!dir)\n        dir = \"ux0:data/cod1/pc\";", "main.c dir")
+              t = sub1(t, "int main(int argc, char **argv)\n{", "int cod_real_main(int argc, char **argv)\n{", "main.c main()")
+              # the working directory is the data folder: Vita paths become relative paths
+              t = t.replace('"ux0:data/cod1/', '"')
+              t = "/* " + MARK + " */\n" + t
+              save("runtime/src/main.c", t)
+
+          # ---------------------------------------------------------------- kernel32.c: clock, args file
+          t = load("shim/src/kernel32.c")
+          if not patched(t):
+              old = """    struct timespec t;
+              clock_gettime(CLOCK_MONOTONIC, &t);
+              return (uint64_t)t.tv_sec * 1000000ull + (uint64_t)t.tv_nsec / 1000ull;"""
+              t = sub1(t, old, "    return cod_ios_now_us();", "kernel32.c clock")
+              t = sub1(t, "#if defined(__vita__)\n    static char file_args[512];",
+                       VITA_OR_IOS + "\n    static char file_args[512];", "kernel32.c args")
+              t = sub1(t, 'args = "+set com_hunkMegs 96 +set r_flares 0";',
+                       'args = getenv("COD_DEFAULT_ARGS") ? getenv("COD_DEFAULT_ARGS") : "+set com_hunkMegs 96 +set r_flares 0";',
+                       "kernel32.c default args")
+              t = sub1(t, '    snprintf(out, out_size, "%s/%s", root, rest);\n}',
+                       '    snprintf(out, out_size, "%s/%s", root, rest);\n    cod_ci_fix(out);\n}', "kernel32.c case-insensitive paths")
+              t = t.replace('"ux0:data/cod1/', '"')
+              t = "/* " + MARK + " */\n" + t
+              save("shim/src/kernel32.c", t)
+
+          t = load("runtime/src/module.c")
+          if not patched(t):
+              t = sub1(t, '    FILE *f = fopen(path, "rb");\n    if (!f)\n        return NULL;',
+                       '    char fixed[1200];\n    snprintf(fixed, sizeof(fixed), "%s", path);\n    cod_ci_fix(fixed);\n    FILE *f = fopen(fixed, "rb");\n    if (!f)\n        return NULL;', "module.c read_file")
+              t = "/* " + MARK + " */\n" + t
+              save("runtime/src/module.c", t)
+
+          # ---------------------------------------------------------------- opengl32.h / opengl32.c: ES 1.1 instead of vitaGL
+          t = load("shim/include/opengl32.h")
+          if not patched(t):
+              old = """#if defined(__vita__)
+          #include <vitaGL.h>
+          #elif defined(__APPLE__)"""
+              new = """#if defined(__vita__)
+          #include <vitaGL.h>
+          #elif defined(COD_IOS_LEGACY)
+          #include <OpenGLES/ES1/gl.h>
+          #include <OpenGLES/ES1/glext.h>
+          /* desktop names the shim and the generated entries use but ES 1.1 lacks */
+          typedef double GLdouble;
+          typedef double GLclampd;
+          typedef unsigned int GLhandleARB;
+          #ifndef GL_UNSIGNED_INT
+          #define GL_UNSIGNED_INT 0x1405
+          #endif
+          #ifndef GL_BGR
+          #define GL_BGR 0x80E0
+          #endif
+          #ifndef GL_BACK
+          #define GL_BACK 0x0405
+          #endif
+          /* ES 1.1 has no glDrawRangeElements: the range is only a hint */
+          #define glDrawRangeElements(m, s, e, c, t, i) glDrawElements((m), (c), (t), (i))
+          #elif defined(__APPLE__)"""
+              t = sub1(t, old, new, "opengl32.h include")
+              t = "/* " + MARK + " */\n" + t
+              save("shim/include/opengl32.h", t)
+
+          t = load("shim/src/opengl32.c")
+          if not patched(t):
+              # the Vita branches that decode DXT textures and use the plain-format upload also apply here; the VBO default
+              # (blocks "vbo_on = !(e && ...") stays as on the desktop (off).
+              parts = t.split(VITA_IF)
+              out = parts[0]
+              count = 0
+              for p in parts[1:]:
+                  count += 1
+                  if p.lstrip().startswith("\n        vbo_on = !(e") or "vbo_on = !(e && e[0] == '0');" in p.split("#else")[0]:
+                      out += VITA_IF + p
+                  else:
+                      out += VITA_OR_IOS + p
+              assert count == 6, "opengl32.c: expected 6 Vita blocks, found %d" % count
+              t = out
+              t = t.replace('"ux0:data/cod1/', '"')
+              t = "/* " + MARK + " */\n" + t
+              save("shim/src/opengl32.c", t)
+
+          # ---------------------------------------------------------------- platform_sdl.c -> OpenGL ES 1.1 window + touch
+          t = load("shim/src/platform_sdl.c")
+          if not patched(t):
+              t = sub1(t, '#include <SDL.h>\n', '#include <SDL.h>\nvoid ios_touch_event(const SDL_Event *e);\n', "platform_sdl.c include")
+              old = """    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+              SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+              SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+              SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);"""
+              new = """    ios_install_lifecycle_watch();
+              SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+              SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+              SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 1);
+              SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+              SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+              SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
+              SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);"""
+              t = sub1(t, old, new, "platform_sdl.c GL attributes")
+              t = sub1(t, "SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_RESIZABLE",
+                       "SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_BORDERLESS",
+                       "platform_sdl.c window flags")
+              # GL function lookup: the ES 1.1 compatibility table
+              m = re.search(r"void \*platform_gl_proc\(const char \*name\)\n\{.*?\n\}\n", t, re.S)
+              assert m, "platform_sdl.c: platform_gl_proc not found"
+              t = t.replace(m.group(0), "void *cod_gles1_proc(const char *name);\n\nvoid *platform_gl_proc(const char *name)\n"
+                                        "{\n    return cod_gles1_proc(name);\n}\n")
+              # overlay before the swap
+              t = sub1(t, "    SDL_GL_SwapWindow(window);\n", "    ios_overlay_draw();\n    SDL_GL_SwapWindow(window);\n    ios_after_swap();\n",
+                       "platform_sdl.c swap")
+              # synthesized touch->mouse events are ignored while the on-screen controls play the game
+              t = sub1(t, "    case SDL_MOUSEMOTION:\n        g_mouse.dx += e->motion.xrel;",
+                       "    case SDL_FINGERDOWN:\n    case SDL_FINGERMOTION:\n    case SDL_FINGERUP:\n        ios_touch_event(e);\n        break;\n"
+                       "    case SDL_MOUSEMOTION:\n        if (e->motion.which == SDL_TOUCH_MOUSEID && pad_in_gameplay())\n            break;\n"
+                       "        g_mouse.dx += e->motion.xrel;", "platform_sdl.c mouse motion")
+              t = sub1(t, "    case SDL_MOUSEBUTTONDOWN:\n    case SDL_MOUSEBUTTONUP: {\n        int down = e->type == SDL_MOUSEBUTTONDOWN;",
+                       "    case SDL_MOUSEBUTTONDOWN:\n    case SDL_MOUSEBUTTONUP: {\n        if (e->button.which == SDL_TOUCH_MOUSEID && pad_in_gameplay())\n            break;\n"
+                       "        int down = e->type == SDL_MOUSEBUTTONDOWN;", "platform_sdl.c mouse buttons")
+              # background: no GL until the app is active again
+              t = sub1(t, "    while (SDL_PollEvent(&e))\n        handle_event(&e);\n}\n",
+                       "    while (SDL_PollEvent(&e))\n        handle_event(&e);\n    ios_wait_foreground();\n}\n",
+                       "platform_sdl.c pump")
+              t = sub1(t, '#include "bench.h"\n', '#include "bench.h"\n#include "pad_input.h"\n', "platform_sdl.c pad include")
+              t = "/* " + MARK + " */\n" + t
+              save("shim/src/platform_sdl.c", t)
+
+          print("cod-vita patched for iOS 6+ armv7")
+          EOF_COD_14
+          chmod +x ios-legacy/scripts/*.sh ios-legacy/scripts/*.py
+          python3 -I ios-legacy/scripts/gen_resources.py ios-legacy/resources
+          python3 -I ios-legacy/scripts/patch_cod.py .
+
+      - name: Theos + toolchain + iPhoneOS 9.3 SDK
+        run: |
+          set -euo pipefail
+          export THEOS="$GITHUB_WORKSPACE/theos"
+          git clone --recursive https://github.com/theos/theos.git "$THEOS"
+          mkdir -p "$THEOS/toolchain/linux/iphone" "$THEOS/sdks"
+          curl -fsSL "https://github.com/L1ghtmann/llvm-project/releases/download/main-update_3-eabca92/iOSToolchain-x86_64.tar.xz" -o /tmp/tc.tar.xz
+          tar -xf /tmp/tc.tar.xz -C "$THEOS/toolchain"
+          curl -fsSL -o /tmp/sdk.tbz2 "https://raw.githubusercontent.com/Sn0wCooder/theos-sdks/master/iPhoneOS9.3.sdk.tbz2"
+          tar -xjf /tmp/sdk.tbz2 -C "$THEOS/sdks"
+          SDK="$THEOS/sdks/iPhoneOS9.3.sdk"
+          for fw in "$SDK"/System/Library/Frameworks/*.framework; do
+            [ -f "$fw/module.map" ] && { mkdir -p "$fw/Modules"; mv "$fw/module.map" "$fw/Modules/module.modulemap"; }
+          done
+          find "$SDK/usr/include" -name module.map | while read -r m; do mv "$m" "$(dirname "$m")/module.modulemap"; done
+          TB="$THEOS/toolchain/linux/iphone/bin"
+          [ -e "$TB/aarch64-apple-darwin14-ranlib" ] || ln -sf "$TB/llvm-ranlib" "$TB/aarch64-apple-darwin14-ranlib" 2>/dev/null || true
+          # toolchain libc++ 19 headers need a __config_site (the SDK 9.3 tarball has no libc++ headers)
+          CS="$TB/../include/c++/v1/__config_site"
+          if [ -d "$SDK/usr/include/c++/v1" ]; then echo "SDK libc++ headers: ok"
+          elif [ ! -f "$CS" ]; then
+            FOUND="$(find "$THEOS/toolchain" -name '__config_site' 2>/dev/null | head -n1)"
+            if [ -n "$FOUND" ]; then cp "$FOUND" "$CS"; else
+              cat > "$CS" <<'EOF_CS'
+          #ifndef _LIBCPP_CONFIG_SITE
+          #define _LIBCPP_CONFIG_SITE
+          #define _LIBCPP_ABI_VERSION 1
+          #define _LIBCPP_ABI_NAMESPACE __1
+          #define _LIBCPP_HAS_THREAD_API_PTHREAD 1
+          #define _LIBCPP_HARDENING_MODE_DEFAULT _LIBCPP_HARDENING_MODE_NONE
+          #define _LIBCPP_PSTL_BACKEND_SERIAL 1
+          #endif
+          EOF_CS
+            fi
+          fi
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+      - name: Fetch + patch SDL2
+        run: ios-legacy/scripts/fetch_sdl.sh
+      - name: Configure (runs the recompiler)
+        run: |
+          set -o pipefail
+          X87=ON; [ "${{ inputs.x87_float }}" = "false" ] && X87=OFF
+          cmake -S "$GITHUB_WORKSPACE/ios-legacy" -B "$GITHUB_WORKSPACE/build" -G Ninja -DCMAKE_MAKE_PROGRAM="$(command -v ninja)" \
+            -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/ios-legacy/cmake/ios-armv7-toolchain.cmake" \
+            -DCOD_RECOMP_OPT="${{ inputs.opt }}" -DCOD_X87_FLOAT=$X87 2>&1 | tee build-configure.log || {
+            tail -n 120 build/CMakeFiles/CMakeError.log || true; exit 1; }
+      - name: Build
+        run: |
+          set -o pipefail
+          cmake --build build -j"$(nproc)" -- -k 0 2>&1 | tee build-make.log
+          cp build/CallOfDuty.map build-link-map.log 2>/dev/null || true
+      - name: Verify Mach-O is armv7
+        run: |
+          file build/CallOfDuty || true
+          "$THEOS"/toolchain/linux/iphone/bin/*otool* -hv build/CallOfDuty | head || true
+      - name: Package IPA (no game data inside)
+        run: ios-legacy/scripts/package_ios.sh build build/out
+      - uses: actions/upload-artifact@v4
+        with: { name: CoD-armv7-iOS7-ipa, path: build/out/CallOfDuty.ipa, if-no-files-found: error }
+      - name: Package .deb (jailbreak)
+        run: |
+          set -euo pipefail
+          D=build/out/deb; rm -rf "$D"; mkdir -p "$D/DEBIAN" "$D/Applications"
+          cp -a build/out/Payload/CallOfDuty.app "$D/Applications/"
+          chmod 755 "$D/Applications/CallOfDuty.app/CallOfDuty"
+          printf 'Package: com.codport.cod.armv7\nName: Call of Duty (armv7)\nVersion: 0.1.0\nArchitecture: iphoneos-arm\nDescription: Call of Duty static-recompilation port for iOS 6+ armv7\nMaintainer: cod-port\nSection: Games\nDepends: firmware (>= 6.0)\n' > "$D/DEBIAN/control"
+          printf '#!/bin/sh\n(uicache -p /Applications/CallOfDuty.app || uicache) >/dev/null 2>&1 || true\nexit 0\n' > "$D/DEBIAN/postinst"
+          chmod 755 "$D/DEBIAN/postinst"
+          dpkg-deb --root-owner-group -Zgzip -b "$D" build/out/CallOfDuty_0.1.0_iphoneos-arm.deb
+      - uses: actions/upload-artifact@v4
+        with: { name: CoD-armv7-iOS7-deb, path: build/out/CallOfDuty_0.1.0_iphoneos-arm.deb, if-no-files-found: error }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: build-logs, path: "build-*.log", if-no-files-found: ignore }
