@@ -1,4 +1,4 @@
-name: Build Call of Duty (iOS 7+ armv7)
+name: Build Call of Duty (iOS 6+ armv7)
 # Self-contained: this single file generates everything under ios-legacy/ and patches the cod-vita sources.
 # Drop it into .github/workflows/ of the cod-vita repo (use a PRIVATE repo: the build contains code recompiled
 # from your own game files, and Actions artifacts of a public repo can be downloaded by anyone logged in).
@@ -65,7 +65,7 @@ jobs:
           set -euo pipefail
           mkdir -p ios-legacy/cmake ios-legacy/patches ios-legacy/include ios-legacy/src ios-legacy/resources ios-legacy/scripts
           cat > ios-legacy/CMakeLists.txt <<'EOF_COD_0'
-          # Call of Duty (cod-vita static recompilation) - iOS 7+ / armv7 (32-bit) build.
+          # Call of Duty (cod-vita static recompilation) - iOS 6+ / armv7 (32-bit) build.
           # Cross-compiled from Linux with the Theos LLVM toolchain + iPhoneOS 9.3 SDK, no Xcode needed.
           #   python3 -I ios-legacy/scripts/patch_cod.py
           #   ios-legacy/scripts/fetch_sdl.sh
@@ -173,7 +173,7 @@ jobs:
             "-weak_framework GameController" "-Wl,-dead_strip" "-Wl,-map,${CMAKE_BINARY_DIR}/CallOfDuty.map")
           EOF_COD_0
           cat > ios-legacy/cmake/ios-armv7-toolchain.cmake <<'EOF_COD_1'
-          # Toolchain: iOS armv7 (min iOS 7.0) cross-compiled from Linux.
+          # Toolchain: iOS armv7 (min iOS 6.0) cross-compiled from Linux.
           # Needs: L1ghtmann LLVM iOS toolchain (Theos) + iPhoneOS 9.3 SDK.
           #   IOS_TOOLCHAIN_BIN  = <theos>/toolchain/linux/iphone/bin   (or set THEOS)
           #   IOS_SDK            = <theos>/sdks/iPhoneOS9.3.sdk          (or set THEOS)
@@ -209,7 +209,7 @@ jobs:
           set(CMAKE_OBJCXX_COMPILER ${IOS_TOOLCHAIN_BIN}/clang++)
           foreach(L C CXX OBJC OBJCXX)
             set(CMAKE_${L}_COMPILER_WORKS TRUE)
-            set(CMAKE_${L}_COMPILER_TARGET armv7-apple-ios7.0)
+            set(CMAKE_${L}_COMPILER_TARGET armv7-apple-ios6.0)
           endforeach()
           find_program(IOS_AR     NAMES llvm-ar ar         HINTS ${IOS_TOOLCHAIN_BIN} NO_DEFAULT_PATH)
           find_program(IOS_RANLIB NAMES llvm-ranlib ranlib HINTS ${IOS_TOOLCHAIN_BIN} NO_DEFAULT_PATH)
@@ -224,7 +224,7 @@ jobs:
           endif()
 
           # 9.3 SDK module maps confuse modern clang.
-          set(_common "-arch armv7 -miphoneos-version-min=7.0 -isysroot ${IOS_SDK} -fno-modules -fno-implicit-modules -fno-implicit-module-maps -Wno-deprecated-declarations -Wno-error")
+          set(_common "-arch armv7 -miphoneos-version-min=6.0 -isysroot ${IOS_SDK} -fno-modules -fno-implicit-modules -fno-implicit-module-maps -Wno-deprecated-declarations -Wno-error")
           set(CMAKE_C_FLAGS_INIT   "${_common}")
           # Toolchain's libc++ 19 headers lack __config_site; use the SDK's own libc++ headers (match the SDK's libc++.dylib).
           set(_cxxinc "")
@@ -234,7 +234,7 @@ jobs:
           set(CMAKE_CXX_FLAGS_INIT "${_common} -stdlib=libc++ ${_cxxinc}")
           set(CMAKE_OBJC_FLAGS_INIT   "${_common}")
           set(CMAKE_OBJCXX_FLAGS_INIT "${_common} -stdlib=libc++ ${_cxxinc}")
-          set(CMAKE_EXE_LINKER_FLAGS_INIT "-arch armv7 -miphoneos-version-min=7.0 -isysroot ${IOS_SDK} ${_ld}")
+          set(CMAKE_EXE_LINKER_FLAGS_INIT "-arch armv7 -miphoneos-version-min=6.0 -isysroot ${IOS_SDK} ${_ld}")
           # Platform/Darwin.cmake forces libtool for static libs (absent on Linux) and overwrites anything set here,
           # which made EVERY try_compile (check_function_exists, pthreads, ...) fail. A rules override is loaded after
           # the platform module and is propagated into try_compile projects, so use plain ar+ranlib there.
@@ -411,7 +411,7 @@ jobs:
                /* Integer truncation of fractional values matches SDL_uikitmetalview and
           EOF_COD_3
           cat > ios-legacy/include/ios_compat.h <<'EOF_COD_4'
-          /* Force-included (-include) into every translation unit of the iOS 7+ armv7 build.
+          /* Force-included (-include) into every translation unit of the iOS 6+ armv7 build.
            *
            * iOS 7 has no __thread (Apple's compilers only support TLS from iOS 9 / dyld 3rd-party TLV from iOS 8+),
            * so the three thread-local variables of the runtime are turned into slots of a pthread_getspecific block.
@@ -459,7 +459,7 @@ jobs:
           #endif
           EOF_COD_4
           cat > ios-legacy/src/ios_support.m <<'EOF_COD_5'
-          /* ios_support.m - iOS 7+ (armv7) glue for the cod-vita runtime.
+          /* ios_support.m - iOS 6+ (armv7) glue for the cod-vita runtime.
            *
            *  - SDL_main: runs the game's main() on a big private stack (the UIKit main thread only has 1 MiB, the
            *    recompiled code nests one C frame per guest call).
@@ -1214,7 +1214,7 @@ jobs:
           }
           EOF_COD_6
           cat > ios-legacy/src/gles1_compat.c <<'EOF_COD_7'
-          /* gles1_compat.c - desktop OpenGL 1.x entry points on top of OpenGL ES 1.1 (iOS 7+, all armv7 devices).
+          /* gles1_compat.c - desktop OpenGL 1.x entry points on top of OpenGL ES 1.1 (iOS 6+, all armv7 devices).
            *
            * The game's renderer (Quake 3 derived) calls fixed-function desktop GL. On the Vita vitaGL provides that; here
            * the host side is the native ES 1.1 driver. platform_gl_proc() (shim/src/opengl32.c asks for every gl* name)
@@ -1851,7 +1851,7 @@ jobs:
           	<key>CFBundleShortVersionString</key><string>0.1.0</string>
           	<key>CFBundleVersion</key><string>1</string>
           	<key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
-          	<key>MinimumOSVersion</key><string>7.0</string>
+          	<key>MinimumOSVersion</key><string>6.0</string>
           	<key>LSRequiresIPhoneOS</key><true/>
           	<key>UIRequiredDeviceCapabilities</key><array><string>armv7</string><string>opengles-1</string></array>
           	<key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
@@ -1900,7 +1900,7 @@ jobs:
           cat > ios-legacy/scripts/package_ios.sh <<'EOF_COD_12'
           #!/usr/bin/env bash
           # Usage: package_ios.sh <build-dir> [out-dir]
-          # -> <out>/CallOfDuty.ipa (ldid fake-signed; for jailbroken / sideloaded iOS 7+ armv7 devices). No game data inside:
+          # -> <out>/CallOfDuty.ipa (ldid fake-signed; for jailbroken / sideloaded iOS 6+ armv7 devices). No game data inside:
           #    copy your Call of Duty folder (CoDSP.exe, the DLLs, main/*.pk3 ...) to  <app Documents>/cod1/pc  (iTunes file
           #    sharing) or, on a jailbroken device, to /var/mobile/Documents/cod1/pc
           set -euo pipefail
@@ -1943,7 +1943,7 @@ jobs:
           EOF_COD_13
           cat > ios-legacy/scripts/patch_cod.py <<'EOF_COD_14'
           #!/usr/bin/env python3
-          """Adapts the cod-vita sources to iOS 7+ / armv7 (OpenGL ES 1.1, no __thread, no clock_gettime, big-stack entry).
+          """Adapts the cod-vita sources to iOS 6+ / armv7 (OpenGL ES 1.1, no __thread, no clock_gettime, big-stack entry).
 
           Run from the repository root:  python3 -I ios-legacy/scripts/patch_cod.py [repo-root]
           Every edit asserts that its anchor exists exactly where expected, so a changed upstream file fails loudly instead
@@ -2184,7 +2184,7 @@ jobs:
               t = "/* " + MARK + " */\n" + t
               save("shim/src/platform_sdl.c", t)
 
-          print("cod-vita patched for iOS 7+ armv7")
+          print("cod-vita patched for iOS 6+ armv7")
           EOF_COD_14
           chmod +x ios-legacy/scripts/*.sh ios-legacy/scripts/*.py
           python3 -I ios-legacy/scripts/gen_resources.py ios-legacy/resources
@@ -2245,17 +2245,18 @@ jobs:
         run: |
           file build/CallOfDuty || true
           "$THEOS"/toolchain/linux/iphone/bin/*otool* -hv build/CallOfDuty | head || true
+          "$THEOS"/toolchain/linux/iphone/bin/*otool* -l build/CallOfDuty | grep -A3 -E 'LC_VERSION_MIN|minos' || true
       - name: Package IPA (no game data inside)
         run: ios-legacy/scripts/package_ios.sh build build/out
       - uses: actions/upload-artifact@v4
-        with: { name: CoD-armv7-iOS7-ipa, path: build/out/CallOfDuty.ipa, if-no-files-found: error }
+        with: { name: CoD-armv7-iOS6-ipa, path: build/out/CallOfDuty.ipa, if-no-files-found: error }
       - name: Package .deb (jailbreak)
         run: |
           set -euo pipefail
           D=build/out/deb; rm -rf "$D"; mkdir -p "$D/DEBIAN" "$D/Applications"
           cp -a build/out/Payload/CallOfDuty.app "$D/Applications/"
           chmod 755 "$D/Applications/CallOfDuty.app/CallOfDuty"
-          printf 'Package: com.codport.cod.armv7\nName: Call of Duty (armv7)\nVersion: 0.1.0\nArchitecture: iphoneos-arm\nDescription: Call of Duty static-recompilation port for iOS 7+ armv7\nMaintainer: cod-port\nSection: Games\nDepends: firmware (>= 7.0)\n' > "$D/DEBIAN/control"
+          printf 'Package: com.codport.cod.armv7\nName: Call of Duty (armv7)\nVersion: 0.1.0\nArchitecture: iphoneos-arm\nDescription: Call of Duty static-recompilation port for iOS 6+ armv7\nMaintainer: cod-port\nSection: Games\nDepends: firmware (>= 6.0)\n' > "$D/DEBIAN/control"
           printf '#!/bin/sh\n(uicache -p /Applications/CallOfDuty.app || uicache) >/dev/null 2>&1 || true\nexit 0\n' > "$D/DEBIAN/postinst"
           chmod 755 "$D/DEBIAN/postinst"
           dpkg-deb --root-owner-group -Zgzip -b "$D" build/out/CallOfDuty_0.1.0_iphoneos-arm.deb
