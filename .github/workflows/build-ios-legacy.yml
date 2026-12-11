@@ -689,9 +689,9 @@ jobs:
                   snprintf(args, sizeof(args),
                            "+set com_hunkMegs %d +set r_flares 0 +set r_mode -1 +set r_customwidth %d +set r_customheight %d "
                            "+set r_fullscreen 1 +set r_picmip 1",
-                           [[NSProcessInfo processInfo] physicalMemory] < (400ull << 20) ? 64 : 96, w, h);
+                           [[NSProcessInfo processInfo] physicalMemory] < (400ull << 20) ? 80 : 96, w, h);
                   if ([[NSProcessInfo processInfo] physicalMemory] < (400ull << 20))
-                      setenv("COD_GUEST_MB", "128", 0);   /* low-RAM iPads (iPad 2 / mini): keep the address space small */
+                      setenv("COD_GUEST_MB", "176", 0);   /* low-RAM iPads (iPad 2 / mini): keep the address space small */
                   setenv("COD_DEFAULT_ARGS", args, 0);
                   /* flush every log line (a crash must not eat the tail) unless the user chose otherwise */
                   setenv("COD_LOG_SYNC", "1", 0);
