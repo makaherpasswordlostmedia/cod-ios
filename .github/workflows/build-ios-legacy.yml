@@ -675,6 +675,22 @@ jobs:
                   if (chdir(pick) != 0)
                       chdir(app);
 
+                  {
+                      /* cod1/env.txt: NAME=value lines (like the Vita's env.txt); wins over the built-in defaults below */
+                      FILE *ef = fopen("env.txt", "r");
+                      if (ef) {
+                          char el[512];
+                          while (fgets(el, sizeof(el), ef)) {
+                              el[strcspn(el, "\r\n")] = 0;
+                              char *eq = strchr(el, '=');
+                              if (el[0] != '#' && eq && eq != el) {
+                                  *eq = 0;
+                                  setenv(el, eq + 1, 1);
+                              }
+                          }
+                          fclose(ef);
+                      }
+                  }
                   [UIApplication sharedApplication].idleTimerDisabled = YES;
 
                   /* Game resolution = screen size in points (no retina: the A5 cannot fill 2x), at most 800 wide. */
