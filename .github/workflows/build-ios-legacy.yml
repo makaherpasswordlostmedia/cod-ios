@@ -13,8 +13,8 @@ on:
   workflow_dispatch:
     inputs:
       opt:
-        description: "Optimization of the generated code"
-        default: "-O2"
+        description: "Optimization of the generated code (-Os = smaller code, less RAM)"
+        default: "-Os"
       x87_float:
         description: "Single-precision x87 registers (faster, as on the Vita)"
         type: boolean
@@ -656,6 +656,8 @@ jobs:
           }
 
           /* ---- memory monitor: resident size every 2 s + low-memory warnings (jetsam kills leave no crash line) ---- */
+          extern unsigned long cod_tex_bytes, cod_tex_count;
+
           static void *mem_thread(void *arg)
           {
               (void)arg;
@@ -666,7 +668,8 @@ jobs:
                   if (task_info(mach_task_self(), TASK_BASIC_INFO, (task_info_t)&ti, &n) == KERN_SUCCESS) {
                       unsigned long r = ti.resident_size >> 20;
                       if (r != last) {
-                          rt_log("mem: resident %lu MB, virtual %lu MB", r, (unsigned long)(ti.virtual_size >> 20));
+                          rt_log("mem: resident %lu MB, virtual %lu MB, textures uploaded %lu (~%lu MB)", r, (unsigned long)(ti.virtual_size >> 20),
+                                 cod_tex_count, cod_tex_bytes >> 20);
                           last = r;
                       }
                   }
@@ -1580,6 +1583,8 @@ jobs:
 
           /* Low-RAM mode (COD_TEX16=1, set automatically on devices with < 400 MB): store 8-bit textures as 16-bit
            * (RGB565 when the image is opaque, RGBA4444 otherwise) - half the texture memory. */
+          unsigned long cod_tex_bytes, cod_tex_count;
+
           static int tex16_on(void)
           {
               static int v = -1;
@@ -1647,6 +1652,11 @@ jobs:
                   } else {
                       type = efmt == GL_RGB ? GL_UNSIGNED_SHORT_5_6_5 : GL_UNSIGNED_SHORT_4_4_4_4;
                   }
+              }
+              if (level == 0 && w > 0 && h > 0) {
+                  size_t bpp = (type == GL_UNSIGNED_SHORT_5_6_5 || type == GL_UNSIGNED_SHORT_4_4_4_4) ? 2 : (efmt == GL_RGBA ? 4 : efmt == GL_RGB ? 3 : efmt == GL_LUMINANCE_ALPHA ? 2 : 1);
+                  cod_tex_bytes += (unsigned long)((size_t)w * (size_t)h * bpp * 4 / 3);
+                  cod_tex_count++;
               }
               glTexImage2D(target, level, (GLint)base, w, h, 0, efmt, type, data);
               free(tmp);
@@ -2217,6 +2227,7 @@ jobs:
           if not patched(t):
               t = drop_line(t, "extern __thread uint32_t g_current_thunk;   /* address of the thunk being executed */",
                             "runtime.h g_current_thunk")
+              t = sub1(t, "uint32_t heap_alloc(uint32_t size);\n", "uint32_t heap_alloc(uint32_t size);\nuint32_t heap_alloc_z(uint32_t size);   /* zeroed; skips untouched fresh memory (stays uncommitted) */\n", "runtime.h heap_alloc_z")
               t = "/* " + MARK + ": g_current_thunk / rt_eh_top / current_thread_id come from ios_compat.h */\n" + t
               save("runtime/include/runtime.h", t)
 
@@ -2270,6 +2281,27 @@ jobs:
           #else
               g_guest_mem_size = 0x40000000u;   /* 1 GiB, committed lazily by the OS */"""
               t = sub1(t, old, new, "memory.c mem_init")
+              t = sub1(t, "void heap_free(uint32_t ptr)\n{", """/* Zeroed allocation. Memory above everything handed out so far is still the untouched (zero) mmap, so it is not
+           * written - that keeps big blocks (the 80 MB hunk) from becoming resident before the game uses them. */
+          uint32_t heap_alloc_z(uint32_t size)
+          {
+              pthread_mutex_lock(&heap_lock);
+              uint32_t top0 = heap_top;
+              uint32_t p = heap_alloc_locked(size);
+              if (p && p + size > heap_top)
+                  heap_top = p + size;
+              pthread_mutex_unlock(&heap_lock);
+              if (!p) {
+                  rt_log("guest heap: out of memory for %u bytes", size);
+                  return 0;
+              }
+              if (p < top0)
+                  memset(g_mem + p, 0, size);
+              return p;
+          }
+
+          void heap_free(uint32_t ptr)
+          {""", "memory.c heap_alloc_z")
               t = "/* " + MARK + " */\n" + t
               save("runtime/src/memory.c", t)
 
@@ -2302,6 +2334,10 @@ jobs:
                        "kernel32.c default args")
               t = sub1(t, '    snprintf(out, out_size, "%s/%s", root, rest);\n}',
                        '    snprintf(out, out_size, "%s/%s", root, rest);\n    cod_ci_fix(out);\n}', "kernel32.c case-insensitive paths")
+              t = sub1(t, "    uint32_t p = heap_alloc(size ? size : 1u);\n    g_bench_ctr.heap_allocs++;\n    if (p && (flags & 0x8u))\n        memset(gptr(p), 0, size);\n",
+                       "    uint32_t p = (flags & 0x8u) ? heap_alloc_z(size ? size : 1u) : heap_alloc(size ? size : 1u);\n    g_bench_ctr.heap_allocs++;\n", "kernel32.c HeapAlloc lazy zero")
+              t = sub1(t, "        uint32_t raw = heap_alloc(sz + 0x10000u);\n", "        uint32_t raw = heap_alloc_z(sz + 0x10000u);\n", "kernel32.c VirtualAlloc raw")
+              t = sub1(t, "            memset(gptr(r), 0, sz);\n            for (uint32_t i = 0; i < 256u; i++) {\n                if (!regions[i].base) {", "            for (uint32_t i = 0; i < 256u; i++) {\n                if (!regions[i].base) {", "kernel32.c VirtualAlloc memset")
               t = sub1(t, "    cmdline = scratch_strdup(line);\n", "    cmdline = scratch_strdup(line);\n    rt_log(\"cmdline: %s%s\", line, getenv(\"COD_DEFAULT_ARGS\") && args == getenv(\"COD_DEFAULT_ARGS\") ? \"   (default args)\" : \"   (from args.txt)\");\n", "kernel32.c cmdline log")
               t = t.replace('"ux0:data/cod1/', '"')
               t = "/* " + MARK + " */\n" + t
