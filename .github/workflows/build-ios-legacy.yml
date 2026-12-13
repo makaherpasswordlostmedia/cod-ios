@@ -473,6 +473,7 @@ jobs:
           #import <objc/runtime.h>
 
           #include <SDL.h>
+          #include <mach/mach.h>
           #include <mach/mach_time.h>
           #include <pthread.h>
           #include <stdio.h>
@@ -654,6 +655,41 @@ jobs:
               add_missing([NSString class], "containsString:", (IMP)contains_imp, "c@:@");
           }
 
+          /* ---- memory monitor: resident size every 2 s + low-memory warnings (jetsam kills leave no crash line) ---- */
+          static void *mem_thread(void *arg)
+          {
+              (void)arg;
+              unsigned long last = 0;
+              for (;;) {
+                  struct task_basic_info ti;
+                  mach_msg_type_number_t n = TASK_BASIC_INFO_COUNT;
+                  if (task_info(mach_task_self(), TASK_BASIC_INFO, (task_info_t)&ti, &n) == KERN_SUCCESS) {
+                      unsigned long r = ti.resident_size >> 20;
+                      if (r != last) {
+                          rt_log("mem: resident %lu MB, virtual %lu MB", r, (unsigned long)(ti.virtual_size >> 20));
+                          last = r;
+                      }
+                  }
+                  usleep(2000000);
+              }
+              return NULL;
+          }
+
+          static void start_mem_monitor(void)
+          {
+              [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
+                                                                object:nil
+                                                                 queue:nil
+                                                            usingBlock:^(NSNotification *n) {
+                                                                (void)n;
+                                                                rt_log("MEMORY WARNING from iOS (jetsam is close)");
+                                                                rt_log_flush();
+                                                            }];
+              pthread_t th;
+              if (pthread_create(&th, NULL, mem_thread, NULL) == 0)
+                  pthread_detach(th);
+          }
+
           static void ios_prepare(void)
           {
               @autoreleasepool {
@@ -688,10 +724,13 @@ jobs:
                   char args[256];
                   snprintf(args, sizeof(args),
                            "+set com_hunkMegs %d +set r_flares 0 +set r_mode -1 +set r_customwidth %d +set r_customheight %d "
-                           "+set r_fullscreen 1 +set r_picmip 1",
-                           [[NSProcessInfo processInfo] physicalMemory] < (400ull << 20) ? 80 : 96, w, h);
+                           "+set r_fullscreen 1 +set r_picmip %d",
+                           [[NSProcessInfo processInfo] physicalMemory] < (400ull << 20) ? 80 : 96, w, h,
+                           [[NSProcessInfo processInfo] physicalMemory] < (400ull << 20) ? 3 : 1);
                   if ([[NSProcessInfo processInfo] physicalMemory] < (400ull << 20))
-                      setenv("COD_GUEST_MB", "176", 0);   /* low-RAM iPads (iPad 2 / mini): keep the address space small */
+                      setenv("COD_GUEST_MB", "176", 0);
+                  if ([[NSProcessInfo processInfo] physicalMemory] < (400ull << 20))
+                      setenv("COD_TEX16", "1", 0);   /* 16-bit texture storage: half the texture memory */   /* low-RAM iPads (iPad 2 / mini): keep the address space small */
                   setenv("COD_DEFAULT_ARGS", args, 0);
                   /* flush every log line (a crash must not eat the tail) unless the user chose otherwise */
                   setenv("COD_LOG_SYNC", "1", 0);
@@ -756,6 +795,7 @@ jobs:
           {
               install_crash_handler();
               install_compat();
+              start_mem_monitor();
               ios_prepare();
               MainArgs a = { argc, argv, 0 };
               void *stk = mmap(NULL, BIG_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -1528,10 +1568,53 @@ jobs:
               return out;
           }
 
-          static void w_glTexImage2D(GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h, GLint border, GLenum fmt,
-                                     GLenum type, const void *data)
+          #ifndef GL_UNSIGNED_SHORT_5_6_5
+          #define GL_UNSIGNED_SHORT_5_6_5 0x8363
+          #define GL_UNSIGNED_SHORT_4_4_4_4 0x8033
+          #endif
+
+          /* Low-RAM mode (COD_TEX16=1, set automatically on devices with < 400 MB): store 8-bit textures as 16-bit
+           * (RGB565 when the image is opaque, RGBA4444 otherwise) - half the texture memory. */
+          static int tex16_on(void)
           {
-              void *tmp = NULL;
+              static int v = -1;
+              if (v < 0) {
+                  const char *e = getenv("COD_TEX16");
+                  v = e && e[0] == '1';
+                  rt_log("textures: 16-bit storage %s", v ? "ON" : "off");
+              }
+              return v;
+          }
+
+          static uint16_t *pack16(const uint8_t *s, size_t n, int alpha_in, int *opaque)
+          {
+              uint16_t *o = (uint16_t *)malloc(n * 2);
+              if (!o)
+                  return NULL;
+              int op = 1;
+              if (alpha_in) {
+                  for (size_t i = 0; i < n; i++)
+                      if (s[i * 4 + 3] < 250) { op = 0; break; }
+              }
+              for (size_t i = 0; i < n; i++) {
+                  unsigned r, g, b;
+                  if (alpha_in) { r = s[i * 4]; g = s[i * 4 + 1]; b = s[i * 4 + 2]; }
+                  else { r = s[i * 3]; g = s[i * 3 + 1]; b = s[i * 3 + 2]; }
+                  if (op) {
+                      o[i] = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+                  } else {
+                      unsigned a = s[i * 4 + 3];
+                      o[i] = (uint16_t)(((r >> 4) << 12) | ((g >> 4) << 8) | ((b >> 4) << 4) | (a >> 4));
+                  }
+              }
+              *opaque = op;
+              return o;
+          }
+
+          static void tex_upload(GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h, GLint border, GLenum fmt,
+                                 GLenum type, const void *data)
+          {
+              void *tmp = NULL, *tmp2 = NULL;
               GLenum base = es_base_format(ifmt, fmt);
               GLenum efmt = fmt;
               if (data && type == GL_UNSIGNED_BYTE && (fmt == D_GL_BGR || fmt == D_GL_BGRA)) {
@@ -1547,8 +1630,35 @@ jobs:
               }
               if (efmt != base)
                   base = efmt;   /* format wins: ES requires them equal */
+              if (type == GL_UNSIGNED_BYTE && (efmt == GL_RGBA || efmt == GL_RGB) && w > 0 && h > 0 && tex16_on()) {
+                  if (data) {
+                      int opq = 0;
+                      tmp2 = pack16((const uint8_t *)data, (size_t)w * (size_t)h, efmt == GL_RGBA, &opq);
+                      if (tmp2) {
+                          data = tmp2;
+                          base = efmt = opq ? GL_RGB : GL_RGBA;
+                          type = opq ? GL_UNSIGNED_SHORT_5_6_5 : GL_UNSIGNED_SHORT_4_4_4_4;
+                      }
+                  } else {
+                      type = efmt == GL_RGB ? GL_UNSIGNED_SHORT_5_6_5 : GL_UNSIGNED_SHORT_4_4_4_4;
+                  }
+              }
               glTexImage2D(target, level, (GLint)base, w, h, 0, efmt, type, data);
               free(tmp);
+              free(tmp2);
+          }
+
+          /* also used by the DXT decode path in opengl32.c (it would otherwise call the ES function directly) */
+          void cod_tex_upload(GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h, GLint border, GLenum fmt,
+                              GLenum type, const void *data)
+          {
+              tex_upload(target, level, ifmt, w, h, border, fmt, type, data);
+          }
+
+          static void w_glTexImage2D(GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h, GLint border, GLenum fmt,
+                                     GLenum type, const void *data)
+          {
+              tex_upload(target, level, ifmt, w, h, border, fmt, type, data);
           }
 
           static void w_glTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h, GLenum fmt,
@@ -2245,6 +2355,11 @@ jobs:
               assert count == 6, "opengl32.c: expected 6 Vita blocks, found %d" % count
               t = out
               t = t.replace('"ux0:data/cod1/', '"')
+              t = sub1(t, "        glTexImage2D(target, level, GL_RGBA, w, h, border, GL_RGBA, GL_UNSIGNED_BYTE, rgba);",
+                       "        cod_tex_upload(target, level, GL_RGBA, w, h, border, GL_RGBA, GL_UNSIGNED_BYTE, rgba);", "dxt upload")
+              t = sub1(t, "#if defined(__vita__) || defined(COD_IOS_LEGACY)\nstatic GLint plain_format(GLint f)",
+                       "#if defined(COD_IOS_LEGACY)\nvoid cod_tex_upload(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *);\n#endif\n"
+                       "#if defined(__vita__) || defined(COD_IOS_LEGACY)\nstatic GLint plain_format(GLint f)", "tex_upload decl")
               t = "/* " + MARK + " */\n" + t
               save("shim/src/opengl32.c", t)
 
