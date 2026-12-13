@@ -1621,10 +1621,63 @@ jobs:
               return o;
           }
 
+          /* ---- low-RAM texture shrinking: drop the biggest mip levels of large textures ------------------------
+           * The game uploads level 0 (full size), then level 1, 2 ... A texture whose level 0 is >= 256 (>= 512) loses its
+           * top 1 (2) mip levels: level k is stored as level k-n, so the chain stays complete and every big texture takes
+           * 1/4 (1/16) of the memory. Only textures that really get a mip chain are affected. */
+          #define TEX_MAX 16384
+          static uint8_t tex_drop[TEX_MAX];
+          static GLuint bound_tex[4];
+          static unsigned cur_unit;
+
+          static void w_glActiveTexture(GLenum t)
+          {
+              cur_unit = t >= GL_TEXTURE0 && t < GL_TEXTURE0 + 4 ? (unsigned)(t - GL_TEXTURE0) : 0;
+              glActiveTexture(t);
+          }
+          static void w_glBindTexture(GLenum target, GLuint id)
+          {
+              if (target == GL_TEXTURE_2D)
+                  bound_tex[cur_unit] = id;
+              glBindTexture(target, id);
+          }
+          static void w_glDeleteTextures(GLsizei n, const GLuint *ids)
+          {
+              for (GLsizei i = 0; i < n; i++)
+                  if (ids[i] < TEX_MAX)
+                      tex_drop[ids[i]] = 0;
+              glDeleteTextures(n, ids);
+          }
+
+          /* returns 0 when this level is dropped, else maps *level */
+          static int remap_level(GLenum target, GLint *level, GLsizei w, GLsizei h, int new_image)
+          {
+              if (target != GL_TEXTURE_2D)
+                  return 1;
+              GLuint id = bound_tex[cur_unit];
+              if (id == 0 || id >= TEX_MAX)
+                  return 1;
+              if (new_image && *level == 0) {
+                  GLsizei m = w > h ? w : h;
+                  tex_drop[id] = (uint8_t)(m >= 512 ? 2 : m >= 256 ? 1 : 0);
+                  return 1;
+              }
+              if (*level >= 1 && tex_drop[id]) {
+                  if (*level < tex_drop[id])
+                      return 0;
+                  *level -= tex_drop[id];
+              } else if (*level == 0 && tex_drop[id] && !new_image) {
+                  return 0;   /* sub-image of a level that no longer has its original size */
+              }
+              return 1;
+          }
+
           static void tex_upload(GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h, GLint border, GLenum fmt,
                                  GLenum type, const void *data)
           {
               void *tmp = NULL, *tmp2 = NULL;
+              if (tex16_on() && !remap_level(target, &level, w, h, 1))
+                  return;
               GLenum base = es_base_format(ifmt, fmt);
               GLenum efmt = fmt;
               if (data && type == GL_UNSIGNED_BYTE && (fmt == D_GL_BGR || fmt == D_GL_BGRA)) {
@@ -1680,6 +1733,8 @@ jobs:
                                         GLenum type, const void *data)
           {
               void *tmp = NULL;
+              if (tex16_on() && !remap_level(target, &level, w, h, 0))
+                  return;
               GLenum efmt = fmt;
               if (data && type == GL_UNSIGNED_BYTE && (fmt == D_GL_BGR || fmt == D_GL_BGRA)) {
                   tmp = swizzle_bgr((const uint8_t *)data, (size_t)w, (size_t)h, fmt == D_GL_BGRA);
@@ -1967,8 +2022,8 @@ jobs:
 
           static const Proc procs[] = {
               /* ES 1.1 as is (same prototype as the desktop function) */
-              E(glActiveTexture), E(glAlphaFunc), E(glBindTexture), E(glBlendFunc), E(glClear), E(glClearColor),
-              E(glClearStencil), E(glColorMask), E(glCullFace), E(glDeleteTextures), E(glDepthFunc), E(glDepthMask),
+              W(glActiveTexture), E(glAlphaFunc), W(glBindTexture), E(glBlendFunc), E(glClear), E(glClearColor),
+              E(glClearStencil), E(glColorMask), E(glCullFace), W(glDeleteTextures), E(glDepthFunc), E(glDepthMask),
               E(glDisable), E(glDisableClientState), E(glEnable), E(glEnableClientState), E(glFinish), E(glFlush),
               E(glFogf), E(glFogfv), E(glFrontFace), E(glGenTextures), E(glGetBooleanv), E(glGetError), E(glGetFloatv),
               E(glGetIntegerv), E(glGetLightfv), E(glGetMaterialfv), E(glGetTexEnvfv), E(glGetTexEnviv),
