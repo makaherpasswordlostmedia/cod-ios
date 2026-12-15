@@ -16,7 +16,7 @@ on:
         description: "Optimization of the generated code"
         default: "-O2"
       x87_float:
-        description: "Single-precision x87 registers (faster, as on the Vita)"
+        description: "Single-precision x87 registers (faster); patch collision code is always built in double"
         type: boolean
         default: true
 permissions: { contents: read }
@@ -140,7 +140,7 @@ jobs:
           list(TRANSFORM GEN_FILES PREPEND "${GEN_DIR}/")
 
           set(COD_RECOMP_OPT "-O2" CACHE STRING "Optimization flag of the generated code")
-          option(COD_X87_FLOAT "Single-precision x87 registers (as on the Vita: faster on the Cortex-A8/A9, inexact)" ON)
+          option(COD_X87_FLOAT "Single-precision x87 registers (as on the Vita: faster on the Cortex-A8/A9; patch collision code stays double)" ON)
 
           set(COD_COMMON_FLAGS -include "${IOS_DIR}/include/ios_compat.h" -fwrapv -fno-strict-aliasing -fsigned-char -w)
 
@@ -2323,6 +2323,52 @@ jobs:
           python3 -I ios-legacy/scripts/gen_resources.py ios-legacy/resources
           python3 -I ios-legacy/scripts/patch_cod.py .
 
+      - name: Patch generator - patch collision code in double precision (fixes MAX_PATCH_PLANES)
+        run: |
+          cat > /tmp/precise_patch.py <<'EOF_PRECISE'
+          import sys
+
+          def load(p):
+              return open(p, encoding="utf-8", newline="").read()
+
+          def save(p, t):
+              open(p, "w", encoding="utf-8", newline="").write(t)
+
+          def sub1(t, old, new, what):
+              n = t.count(old)
+              if n != 1:
+                  sys.exit("precise_x87: %s: expected exactly one match, found %d" % (what, n))
+              return t.replace(old, new)
+
+          MARK = "COD_PRECISE_X87_PATCHED"
+
+          # recomp.h: a file that defines COD_X87_PRECISE keeps double-precision x87 registers
+          h = "runtime/include/recomp.h"
+          t = load(h)
+          if MARK not in t:
+              t = sub1(t, "#ifdef COD_X87_FLOAT\ntypedef float x87_t;",
+                       "#if defined(COD_X87_FLOAT) && !defined(COD_X87_PRECISE)   /* " + MARK + " */\ntypedef float x87_t;",
+                       "recomp.h x87_t")
+              save(h, t)
+
+          # gen.py: find the patch-collision functions and emit them into funcs_precise_*.c
+          HELPER = '    def precise_set(self):\n        """Functions that must run with double-precision x87 even when COD_X87_FLOAT is on.\n\n        The BSP patch collision code (Quake 3\'s CM_GeneratePatchCollide) merges planes with\n        small epsilons; with single-precision registers fewer planes merge and the engine\n        raises MAX_PATCH_PLANES. The set is found without fixed addresses: the functions\n        that reference the error string, their callers (up to PREC_UP levels, which reaches\n        the grid subdivision) and every callee of those that uses the x87 unit."""\n        import struct\n        PREC_UP = int(os.environ.get(\'COD_PRECISE_UP\', \'3\'))\n        needle = b\'MAX_PATCH_PLANES\\0\'\n        vas = []\n        for p in self.modules:\n            for sec in p.sections:\n                if sec.raw_size <= 0:\n                    continue\n                blob = p.data[sec.raw_off:sec.raw_off + sec.raw_size]\n                i = blob.find(needle)\n                while i >= 0:\n                    vas.append(sec.va + i)\n                    i = blob.find(needle, i + 1)\n        if not vas:\n            print(\'precise x87: string MAX_PATCH_PLANES not found; nothing forced to double\')\n            return set()\n        pats = [struct.pack(\'<I\', v) for v in vas]\n        callees, has_x87 = {}, {}\n        anchors = set()\n        for e, fn in self.funcs.items():\n            cs, fp = set(), False\n            for a, ins in fn.insns.items():\n                raw = bytes(ins.raw.bytes)\n                if ins.mnem.split()[-1] == \'call\':\n                    t = self.an.direct_target(ins)\n                    if t is not None and t in self.func_set:\n                        cs.add(t)\n                elif raw and raw[0] in (0xD8, 0xD9, 0xDA, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF):\n                    fp = True\n                if any(pt in raw for pt in pats):\n                    anchors.add(e)\n            callees[e], has_x87[e] = cs, fp\n        callers = {}\n        for e, cs in callees.items():\n            for t in cs:\n                callers.setdefault(t, set()).add(e)\n        sel = set(anchors)\n        front = set(anchors)\n        for _ in range(PREC_UP):\n            front = {c for f in front for c in callers.get(f, ()) if c not in sel}\n            sel |= front\n        # x87-using callees (transitively through any callee) of the selected functions\n        work = list(sel)\n        seen = set(sel)\n        while work:\n            f = work.pop()\n            for t in callees.get(f, ()):\n                if t not in seen:\n                    seen.add(t)\n                    work.append(t)\n                    if has_x87.get(t):\n                        sel.add(t)\n        print(\'precise x87 (double): %d anchor(s) %s, %d functions in total\' % (\n            len(anchors), \' \'.join(\'%08X\' % a for a in sorted(anchors)), len(sel)))\n        return sel\n\n'
+
+          OLD_RUN = '        entries = sorted(self.funcs)\n        unsupported = {}\n        chunks = [entries[i:i + self.FUNCS_PER_FILE] for i in range(0, len(entries), self.FUNCS_PER_FILE)]\n        files = []\n        for n, chunk in enumerate(chunks):\n            path = os.path.join(out_dir, \'funcs_%03d.c\' % n)\n            files.append(os.path.basename(path))\n            with write_if_changed(path) as f:\n                f.write(\'/* Generated by tools/recomp/gen.py - do not edit. */\\n#include "recomp_gen.h"\\n\\n\')\n'
+
+          NEW_RUN = '        entries = sorted(self.funcs)\n        unsupported = {}\n        precise = self.precise_set() if os.environ.get(\'COD_PRECISE\') != \'0\' else set()\n        normal = [e for e in entries if e not in precise]\n        pre = [e for e in entries if e in precise]\n        chunks = [normal[i:i + self.FUNCS_PER_FILE] for i in range(0, len(normal), self.FUNCS_PER_FILE)]\n        pchunks = [pre[i:i + self.FUNCS_PER_FILE] for i in range(0, len(pre), self.FUNCS_PER_FILE)]\n        jobs = [(\'funcs_%03d.c\' % n, c, False) for n, c in enumerate(chunks)]\n        jobs += [(\'funcs_precise_%03d.c\' % n, c, True) for n, c in enumerate(pchunks)]\n        files = []\n        for fname, chunk, is_precise in jobs:\n            path = os.path.join(out_dir, fname)\n            files.append(os.path.basename(path))\n            with write_if_changed(path) as f:\n                f.write(\'/* Generated by tools/recomp/gen.py - do not edit. */\\n\')\n                if is_precise:\n                    f.write(\'#define COD_X87_PRECISE 1   /* double-precision x87 registers in this file */\\n\')\n                f.write(\'#include "recomp_gen.h"\\n\\n\')\n'
+
+          p = "tools/recomp/gen.py"
+          t = load(p)
+          if MARK not in t:
+              t = sub1(t, "    def fpu_summaries(self):", "    # " + MARK + "\n" + HELPER + "    def fpu_summaries(self):", "gen.py helper")
+              t = sub1(t, OLD_RUN, NEW_RUN, "gen.py run() split")
+              t = sub1(t, "print('functions: %d, files: %d' % (len(entries), len(files)))",
+                       "print('functions: %d (%d precise), files: %d' % (len(entries), len(pre), len(files)))", "gen.py stats")
+              save(p, t)
+          print("precise_x87: patched gen.py + recomp.h")
+          EOF_PRECISE
+          python3 /tmp/precise_patch.py
       - name: Theos + toolchain + iPhoneOS 9.3 SDK
         run: |
           set -euo pipefail
