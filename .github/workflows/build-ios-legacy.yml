@@ -16,9 +16,13 @@ on:
         description: "Optimization of the generated code"
         default: "-O2"
       x87_float:
-        description: "Single-precision x87 registers (faster); patch collision code is always built in double"
+        description: "Hybrid fast mode: float x87 everywhere except collision code (forced double). Default off = exact double everywhere"
         type: boolean
-        default: true
+        default: false
+      profile:
+        description: "Build with the sampling profiler (writes cod1_profile.txt next to cod1.log; slower, for measuring only)"
+        type: boolean
+        default: false
 permissions: { contents: read }
 jobs:
   build:
@@ -140,15 +144,19 @@ jobs:
           list(TRANSFORM GEN_FILES PREPEND "${GEN_DIR}/")
 
           set(COD_RECOMP_OPT "-O2" CACHE STRING "Optimization flag of the generated code")
-          option(COD_X87_FLOAT "Single-precision x87 registers (as on the Vita: faster on the Cortex-A8/A9; patch collision code stays double)" ON)
+          option(COD_X87_FLOAT "Single-precision x87 registers (faster, inexact; can cause MAX_PATCH_PLANES)" OFF)
 
-          set(COD_COMMON_FLAGS -include "${IOS_DIR}/include/ios_compat.h" -fwrapv -fno-strict-aliasing -fsigned-char -w)
+          set(COD_COMMON_FLAGS -include "${IOS_DIR}/include/ios_compat.h" -ffp-contract=off -fno-math-errno -fomit-frame-pointer -mtune=cortex-a9 -fwrapv -fno-strict-aliasing -fsigned-char -w)
 
           add_library(cod_recomp STATIC ${GEN_FILES})
           target_include_directories(cod_recomp PUBLIC "${COD_ROOT}/runtime/include" "${GEN_DIR}")
           target_compile_options(cod_recomp PRIVATE ${COD_RECOMP_OPT} ${COD_COMMON_FLAGS})
           if(COD_X87_FLOAT)
             target_compile_definitions(cod_recomp PRIVATE COD_X87_FLOAT)
+          endif()
+          option(COD_PROFILE "Sampling profiler (see runtime/src/profile.c)" OFF)
+          if(COD_PROFILE)
+            target_compile_definitions(cod_recomp PUBLIC COD_PROFILE)
           endif()
 
           # ---- host side: runtime + Win32/GL/Miles shims + the iOS layer ----------------------------------------------
@@ -167,6 +175,9 @@ jobs:
             "${SDL_DIR}/include" "${SDL_DIR}/include/SDL2")
           target_compile_options(CallOfDuty PRIVATE -O2 ${COD_COMMON_FLAGS})
           target_compile_definitions(CallOfDuty PRIVATE COD_PORT_VERSION="${COD_PORT_VERSION}")
+          if(COD_PROFILE)
+            target_compile_definitions(CallOfDuty PRIVATE COD_PROFILE)
+          endif()
 
           target_link_libraries(CallOfDuty PRIVATE cod_recomp SDL2main SDL2-static
             "-framework UIKit" "-framework Foundation" "-framework OpenGLES" "-framework QuartzCore"
@@ -697,24 +708,27 @@ jobs:
                   CGRect b = [UIScreen mainScreen].bounds;
                   int w = (int)(b.size.width > b.size.height ? b.size.width : b.size.height);
                   int h = (int)(b.size.width > b.size.height ? b.size.height : b.size.width);
-                  if (w > 800) {
-                      h = h * 800 / w;
-                      w = 800;
+                  /* COD_MAX_WIDTH (env.txt) lowers the render resolution for more fps, e.g. 640 or 512 */
+                  int maxw = getenv("COD_MAX_WIDTH") ? atoi(getenv("COD_MAX_WIDTH")) : 640;
+                  if (maxw < 320 || maxw > 800)
+                      maxw = 800;
+                  if (w > maxw) {
+                      h = h * maxw / w;
+                      w = maxw;
                   }
                   w &= ~1;
                   h &= ~1;
                   char args[256];
                   snprintf(args, sizeof(args),
                            "+set com_hunkMegs %d +set r_flares 0 +set r_mode -1 +set r_customwidth %d +set r_customheight %d "
-                           "+set r_fullscreen 1 +set r_picmip 1",
+                           "+set r_fullscreen 1 +set r_picmip 2 +set r_dynamiclight 0 +set r_fastsky 1 +set r_subdivisions 8 +set r_lodCurveError 1500 +set cg_gibs 0 +set r_finish 0 +set com_maxfps 60",
                            [[NSProcessInfo processInfo] physicalMemory] < (400ull << 20) ? 96 : 128, w, h);
                   if ([[NSProcessInfo processInfo] physicalMemory] < (400ull << 20))
                       setenv("COD_GUEST_MB", "208", 0);   /* low-RAM iPads: heap = guest - 48 MiB, must hold the 96 MiB hunk + the rest (lazily committed) */
                   else
                       setenv("COD_GUEST_MB", "256", 0);   /* 128 MiB hunk needs a 208 MiB heap */
                   setenv("COD_DEFAULT_ARGS", args, 0);
-                  /* flush every log line (a crash must not eat the tail) unless the user chose otherwise */
-                  setenv("COD_LOG_SYNC", "1", 0);
+                  /* per-line log flushing costs frame time: off by default (set COD_LOG_SYNC=1 in env.txt when hunting a crash) */
                   /* the game leaves __CoDSP behind while running; a stale one makes it ask for "safe mode" */
                   unlink("pc/__CoDSP");
                   unlink("__CoDSP");
@@ -735,7 +749,7 @@ jobs:
                          [[d systemVersion] UTF8String], b.size.width, b.size.height, (double)[[UIScreen mainScreen] scale], cwd);
                   rt_log("env: physical mem %llu MB, SDL %d.%d.%d", (unsigned long long)([[NSProcessInfo processInfo] physicalMemory] >> 20),
                          SDL_MAJOR_VERSION, SDL_MINOR_VERSION, SDL_PATCHLEVEL);
-                  const char *e[] = { "COD_DEFAULT_ARGS", "COD_GUEST_MB", "COD_GL_DEBUG", "COD_LOG_SYNC", "COD_NO_OVERLAY" };
+                  const char *e[] = { "COD_DEFAULT_ARGS", "COD_GUEST_MB", "COD_GL_DEBUG", "COD_LOG_SYNC", "COD_NO_OVERLAY", "COD_MAX_WIDTH" };
                   for (unsigned i = 0; i < sizeof(e) / sizeof(e[0]); i++)
                       rt_log("env: %s=%s", e[i], getenv(e[i]) ? getenv(e[i]) : "(unset)");
               }
@@ -2410,10 +2424,13 @@ jobs:
       - name: Configure (runs the recompiler)
         run: |
           set -o pipefail
-          X87=ON; [ "${{ inputs.x87_float }}" = "false" ] && X87=OFF
+          X87=OFF; [ "${{ inputs.x87_float }}" = "true" ] && X87=ON
+          # hybrid (float) mode: force a wider call-tree of collision code into double so MAX_PATCH_PLANES stays away
+          export COD_PRECISE_UP=6
+          PROF=OFF; [ "${{ inputs.profile }}" = "true" ] && PROF=ON
           cmake -S "$GITHUB_WORKSPACE/ios-legacy" -B "$GITHUB_WORKSPACE/build" -G Ninja -DCMAKE_MAKE_PROGRAM="$(command -v ninja)" \
             -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/ios-legacy/cmake/ios-armv7-toolchain.cmake" \
-            -DCOD_RECOMP_OPT="${{ inputs.opt }}" -DCOD_X87_FLOAT=$X87 2>&1 | tee build-configure.log || {
+            -DCOD_RECOMP_OPT="${{ inputs.opt }}" -DCOD_X87_FLOAT=$X87 -DCOD_PROFILE=$PROF 2>&1 | tee build-configure.log || {
             tail -n 120 build/CMakeFiles/CMakeError.log || true; exit 1; }
       - name: Build
         run: |
